@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.leo.touchlab.devicetest" android:versionCode="42" android:versionName="0.1.41">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <instrumentation android:name="dev.leo.touchlab.DeviceTest"
+        android:targetPackage="dev.leo.touchlab.devicetest" />
+    <application android:extractNativeLibs="true" android:label="触界 · 手势回放测试" android:testOnly="true"
+        android:theme="@style/TouchLab" android:icon="@drawable/ic_lab"
+        android:allowBackup="false" android:supportsRtl="true" android:usesCleartextTraffic="false">
+        <activity android:name="dev.leo.touchlab.MainActivity" android:exported="false"
+            android:configChanges="keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout"
+            android:windowSoftInputMode="stateAlwaysHidden|adjustResize" />
+        <!-- Explicit foreground start from the local debugging shell only. -->
+        <activity-alias android:name=".Preview" android:exported="true"
+            android:permission="android.permission.DUMP"
+            android:targetActivity="dev.leo.touchlab.MainActivity" />
+        <activity android:name="dev.leo.touchlab.ProbeStandby" android:exported="true"
+            android:excludeFromRecents="true" android:permission="android.permission.DUMP" />
+    </application>
+</manifest>

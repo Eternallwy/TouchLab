@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+<key>CFBundleDisplayName</key><string>触界 · 手势实验室</string>
+<key>CFBundleName</key><string>触界</string>
+<key>CFBundleIdentifier</key><string>dev.leo.touchlab</string>
+<key>CFBundleVersion</key><string>38</string>
+<key>CFBundleShortVersionString</key><string>0.1.37</string>
+<key>CFBundleExecutable</key><string>TouchLab</string>
+<key>CFBundleIconFile</key><string>TouchLab</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSLocalNetworkUsageDescription</key><string>与本次批准的平板传输指针、手势和回执。只有确认共享画面后才发送所选屏幕。</string>
+<key>NSAudioCaptureUsageDescription</key><string>在本地检查系统音频电平与静音状态，不保存音频。</string>
+<key>NSScreenCaptureUsageDescription</key><string>按你的选择向已配对平板实时共享屏幕，或在本机检查采集能力。触界不保存桌面画面。</string>
+</dict></plist>
