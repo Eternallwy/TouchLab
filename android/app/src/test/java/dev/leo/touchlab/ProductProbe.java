@@ -73,8 +73,7 @@ public final class ProductProbe {
             // Two ordered messages refer to the same interrupted picture.
             exchange(cipher, s, "{\"t\":\"resume\",\"id\":1,\"epoch\":18,\"n\":3}", "\"epoch\":19");
             exchange(cipher, s, "{\"t\":\"resume\",\"id\":1,\"epoch\":18,\"n\":4}", "\"t\":\"ping\"");
-            exchange(cipher, s, "{\"t\":\"frame\",\"id\":1,\"epoch\":19,\"frame\":3,\"n\":5}", "\"verify\":true");
-            exchange(cipher, s, "{\"t\":\"verify\",\"id\":1,\"epoch\":19,\"token\":1,\"n\":6}", "\"checking\":true");
+            exchange(cipher, s, "{\"t\":\"frame\",\"id\":1,\"epoch\":19,\"frame\":3,\"n\":5}", "\"swipe\":true");
         }
         controlGap(pairing);
     }

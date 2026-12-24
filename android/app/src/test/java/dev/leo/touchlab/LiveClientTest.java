@@ -765,8 +765,6 @@ public final class LiveClientTest {
             Thread.sleep(5);
             check(p.client.canControl(5) && p.client.acceptsDown(0) && !p.client.acceptsDown(100),
                     "held=false requires a new physical DOWN on the same epoch");
-            p.client.requireNewDown();
-            check(!p.client.acceptsDown(4),"pre-verification down cannot participate in a trial");
         }
     }
 

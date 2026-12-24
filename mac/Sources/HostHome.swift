@@ -371,12 +371,10 @@ private struct ActiveHost: View {
                     Divider()
                     if !NSScreen.screensHaveSeparateSpaces {
                         Text("Mac 未开启「显示器具有单独的空间」，无法独立切换桌面。点按和滚动仍跟随所选屏幕。")
-                    } else if product.target != nil {
-                        Text("验证时请把鼠标留在另一屏，在 Pad 上三指横滑一次。若系统不支持定向，验证可能切换另一屏。")
-                        Button(product.checking ? "正在验证…" : "验证此屏三指切换") {
-                            product.verifySwipe()
-                            if product.checking { shell.hide() }
-                        }.disabled(product.checking)
+                    } else if product.approved.count < NSScreen.screens.count {
+                        Text("共享全部显示器后，可直接在所选屏幕上三指横滑切换桌面。")
+                    } else {
+                        Text("在 Pad 上三指横滑可切换所选屏幕的桌面。")
                     }
                 }
                 Divider()

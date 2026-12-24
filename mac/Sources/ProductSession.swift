@@ -39,7 +39,6 @@ final class ProductSession: ObservableObject {
     @Published private(set) var asking = false
     @Published private(set) var target: Screen?
     @Published private(set) var message = "等待 Pad 选择屏幕"
-    @Published private(set) var checking = false
 
     init(video: VideoShare, session: Session, scope: [Screen], secret: SymmetricKey,
          client: UInt64, mesh: LiveMesh?, end: @escaping (String) -> Void,
@@ -200,26 +199,8 @@ final class ProductSession: ObservableObject {
             paused = false
             if chosen != nil { reselect() } else { announce() }
         case "verify":
-            guard gate.matchesVerification(m), !checking, let target else { return true }
-            guard canInput(gate.epoch), !session.running else {
-                notice("暂时无法验证，请稍后重试")
-                return true
-            }
-            guard canOfferVerification else {
-                notice("请在 Mac 上验证此屏的三指切换")
-                return true
-            }
-            guard !Session.canTargetSwipe(target.geometry) else {
-                send("control",state())
-                return true
-            }
-            guard let point = CGEvent(source:nil)?.location,
-                  approved.contains(where:{ $0.id != target.id && $0.geometry.contains(point) }) else {
-                notice("请先把鼠标移到另一块屏幕")
-                return true
-            }
-            verifySwipe()
-            if !checking { notice("暂时无法验证，请稍后重试") }
+            // Old Pad builds can still send this while a target is changing.
+            if gate.ready { send("control",state()) }
         case "ask":
             if !session.direct && !asking { asking = true; requestUntil = now+60 }
         case "quality":
@@ -293,7 +274,6 @@ final class ProductSession: ObservableObject {
     func suspend() {
         controlLease.retire(at:now)
         gate.invalidate()
-        checking = false
         cancel?()
         focus.reset()
         Session.cancelSwipeCheck()
@@ -309,22 +289,9 @@ final class ProductSession: ObservableObject {
         message = "网络波动，正在恢复…"
     }
 
-    private var canOfferVerification: Bool {
-        guard gate.ready, controlling, session.direct, !checking, !paused,
-              approved.allSatisfy({ video.screens.contains($0) && CGDisplayIsInMirrorSet($0.id) == 0 &&
-                  CGDisplayBounds($0.id) == $0.geometry }) else { return false }
-        let displays = NSScreen.screens
-        let ids = displays.compactMap {
-            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
-        }
-        return ids.count == displays.count && allowsPadVerification(connected:ids,approved:approved.map(\.id),
-                                                                   separateSpaces:NSScreen.screensHaveSeparateSpaces)
-    }
-
     private func state(held: Bool? = nil) -> [String:Any] {
-        let swipe = chosen.map { Session.canTargetSwipe($0.geometry) } ?? false
-        return gate.state(live:session.direct,swipe:swipe,checking:checking,held:held,
-                          verify:!swipe && canOfferVerification)
+        let swipe = session.direct && (chosen.map { Session.canTargetSwipe($0.geometry) } ?? false)
+        return gate.state(live:session.direct,swipe:swipe,held:held)
     }
 
     private func newTarget() {
@@ -342,9 +309,7 @@ final class ProductSession: ObservableObject {
         controlling = false
         mesh?.phase(.controlHeld)
         message = "控制已暂停，等待网络恢复…"
-        // Keep a pending or already completed test on its original deadline.
-        // A moving swipe and all edits must be retired immediately.
-        checking = Session.pauseSwipeCheck()
+        // The screen binding survives. No gesture or editor does.
         cancel?()
         focus.revoke()
         send("control",state(held:true))
@@ -363,7 +328,7 @@ final class ProductSession: ObservableObject {
         case .rejected: return false
         case .restored:
             controlling = true
-            message = checking ? "正在验证此屏三指切换…" : "控制中"
+            message = "控制中"
             mesh?.phase(.controlRestored)
             send("control",state(held:false))
         case .fresh: break
@@ -386,6 +351,26 @@ final class ProductSession: ObservableObject {
         controlling = session.direct
         message = session.direct ? "控制中" : "仅查看"
         if session.direct {
+            let epoch = gate.epoch, id = gate.request
+            Session.selectSwipeTarget(screen.geometry,approved:approved.map(\.id)) { [weak self] result in
+                // The first marker check can run inside stroke.handle. Wait
+                // until that mutation ends before cancelling a misrouted swipe.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.active, self.gate.ready, self.gate.request == id,
+                          self.gate.epoch == epoch, self.target == screen else { return }
+                    switch result {
+                    case .started: self.mesh?.phase(.swipeStarted)
+                    case .unchanged: break
+                    case .onTarget: self.mesh?.phase(.swipeVerified)
+                    case .offTarget:
+                        self.mesh?.phase(.swipeFailed)
+                        if self.session.tabletRunning { self.cancel?() }
+                        self.message = "未能独立切换所选屏幕，已暂停三指切换"
+                        self.send("control",self.state())
+                        self.notice(self.message)
+                    }
+                }
+            }
             focus.select(epoch:video.epoch,bounds:screen.geometry,activate:true)
         }
         send("control",state())
@@ -401,31 +386,10 @@ final class ProductSession: ObservableObject {
         guard let epoch = packet.pointer?.epoch ?? packet.swipeEpoch, canInput(epoch) else { return false }
         if packet.pointer == nil, packet.kind == .active, let screen = chosen,
            !session.tabletRunning && !Session.canTargetSwipe(screen.geometry) {
-            notice("请在 Mac 上验证此屏的三指切换")
+            notice("未能独立切换所选屏幕，已暂停三指切换")
             return false
         }
         return true
-    }
-
-    func verifySwipe() {
-        guard let target, canInput(gate.epoch), !checking, !session.running else { return }
-        revokeEditor()
-        checking = true
-        let started = Session.beginSwipeCheck(target.geometry) { [weak self] result in
-            guard let self else { return }
-            self.checking = false
-            self.message = result
-            self.mesh?.phase(Session.canTargetSwipe(target.geometry) ? .swipeVerified : .swipeFailed)
-            if self.active && self.gate.ready { self.send("control",self.state()) }
-        }
-        if !started {
-            checking = false
-            message = "请检查各显示器独立空间和辅助功能权限。"
-            return
-        }
-        message = "15 秒内把鼠标留在另一屏，在 Pad 三指横滑一次。"
-        mesh?.phase(.swipeStarted)
-        send("control",state())
     }
 
     func setControl(_ allow: Bool) {

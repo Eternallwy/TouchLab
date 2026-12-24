@@ -4,6 +4,23 @@ import Combine
 
 @main struct TestMain {
     @MainActor private static func checkTablet(_ check: (Bool,String) -> Void) {
+        var route = SwipeRoute(target:9,approved:[8,9])
+        check(route.permits([9,8],separate:true,vertical:false), "first swipe required manual setup")
+        check(!route.permits([8,9],separate:false,vertical:false), "coupled Spaces allowed")
+        check(!route.permits([8,9],separate:true,vertical:true), "global vertical swipe allowed")
+        check(!route.permits([8,9,10],separate:true,vertical:false), "unapproved display allowed")
+        check(!route.permits([8,10],separate:true,vertical:false), "changed layout allowed")
+        check(route.observe([]) == .unchanged && route.permits([8,9],separate:true,vertical:false),
+              "edge or cancellation blocked retry")
+        check(route.observe([9]) == .onTarget && route.permits([8,9],separate:true,vertical:false),
+              "targeted swipe blocked next swipe")
+        check(route.observe([8,9]) == .offTarget && !route.permits([8,9],separate:true,vertical:false),
+              "coupled switch did not stop gestures")
+        let other = SwipeRoute(target:8,approved:[8,9])
+        check(other.permits([8,9],separate:true,vertical:false), "previous screen disabled next screen")
+        check(SwipeRoute(target:8,approved:[8]).permits([8],separate:false,vertical:true), "single screen regressed")
+        print("PASS   切屏即用、连续滑动、边界重试、未授权屏与异屏误切保护")
+
         var paced = TabletDisplayPacer()
         check(paced.immediate(0.1,after:0,at:1), "first sample delayed")
         check(!paced.immediate(0.3,after:0.1,at:1.001) && !paced.immediate(0.2,after:0.1,at:1.003),

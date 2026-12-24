@@ -167,10 +167,6 @@ final class HostMenu: NSObject, ObservableObject, NSMenuDelegate, NSWindowDelega
         if let product = receiver.product {
             add(session.direct ? "改为仅查看" : "允许控制…",session.direct ? "eye" : "cursorarrow",#selector(changeMode))
             add("管理共享屏幕…  \(product.approved.count) 块","display.2",#selector(manage))
-            if session.direct && product.target != nil && NSScreen.screens.count > 1 {
-                add(NSScreen.screensHaveSeparateSpaces ? "验证此屏三指切换…" : "三指切换需要独立空间…",
-                    "hand.draw",#selector(show))
-            }
             add("停止共享","stop.fill",#selector(stop),".")
             menu.items.last?.keyEquivalentModifierMask = [.control,.option,.command]
         } else if receiver.stage == .off {

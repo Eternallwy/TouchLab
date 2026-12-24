@@ -22,7 +22,6 @@ final class ControlTarget {
     private int request, desired, epoch, visible, sent, tap, focus, nextEdit, lastEdit;
     private int renderedEpoch, renderedFrame, interruptedRequest, interruptedEpoch;
     private boolean target, ready, live, swipe, needsResume, inputPaused, held;
-    private boolean verify, requested, checking, awaitingResult;
 
     int count() { return screens.length; }
     Screen at(int i) { return screens[i]; }
@@ -41,10 +40,6 @@ final class ControlTarget {
     boolean inputPaused() { return inputPaused; }
     boolean held() { return held; }
     boolean active() { return ready && live && !inputPaused && !interrupted(); }
-    boolean canVerify() { return active() && verify && !swipe && !checking && !requested; }
-    boolean requested() { return requested; }
-    boolean checking() { return checking; }
-    boolean awaitingResult() { return awaitingResult; }
     int tap() { return tap; }
     int focus() { return focus; }
     int outstanding() { return nextEdit - lastEdit; }
@@ -64,7 +59,6 @@ final class ControlTarget {
 
     void suspend() {
         ready = target = swipe = needsResume = inputPaused = held = false;
-        verify = requested = checking = awaitingResult = false;
         sent = 0;
         blur();
     }
@@ -80,18 +74,11 @@ final class ControlTarget {
     // Only an ordered host update for a confirmed control target can lift
     // this hold. A normal swipe permission update or UDP echo cannot.
     boolean hold(int id,int token,int generation,boolean control,boolean gestures,boolean next) {
-        return hold(id,token,generation,control,gestures,next,false,false);
-    }
-
-    boolean hold(int id,int token,int generation,boolean control,boolean gestures,boolean next,
-                 boolean allowVerify,boolean trial) {
         if (!ready || !live || !control || interrupted() || id != request || generation != epoch
                 || token != desired || token != visible || held == next) return false;
         if (next) pauseInput();
         held = next;
         swipe = gestures;
-        if (held) verify = requested = false;
-        else verification(allowVerify,trial);
         return true;
     }
 
@@ -150,7 +137,6 @@ final class ControlTarget {
         renderedEpoch = renderedFrame = 0;
         sent = 0;
         ready = inputPaused = held = false;
-        verify = requested = checking = awaitingResult = false;
         blur();
         return needsResume;
     }
@@ -162,35 +148,13 @@ final class ControlTarget {
     }
 
     boolean confirm(int id,int generation,boolean control,boolean gestures) {
-        return confirm(id,generation,control,gestures,false,false);
-    }
-
-    boolean confirm(int id,int generation,boolean control,boolean gestures,boolean allowVerify,boolean trial) {
         if (!target || interrupted() || id != request || generation != epoch || sent == 0 || renderedEpoch != epoch
                 || control != live) return false;
         ready = true;
         swipe = gestures;
         visible = desired;
-        if (!held) verification(allowVerify,trial);
         return true;
     }
-
-    // Only an accepted control update can announce a trial or grant a swipe.
-    private void verification(boolean allow,boolean trial) {
-        verify = live && allow && screens.length > 1;
-        requested = false;
-        checking = live && trial;
-        awaitingResult = checking && (awaitingResult || !swipe);
-    }
-
-    boolean requestVerification(int id,int token,int generation) {
-        if (!canVerify() || id != request || token != desired || token != visible || generation != epoch) return false;
-        requested = true;
-        return true;
-    }
-
-    void verificationDeclined() { requested = false; }
-    void trialReleased() { if (active() && checking) awaitingResult = true; }
 
     void tapped(int stroke) {
         blur();

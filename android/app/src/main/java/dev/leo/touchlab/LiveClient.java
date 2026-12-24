@@ -183,7 +183,6 @@ final class LiveClient {
     synchronized long clientId() { return videoPeer; }
     synchronized int lastTap() { return lastTap; }
     synchronized long inputRevision() { return inputRevision; }
-    synchronized void requireNewDown() { freshAfter = now(); }
     synchronized boolean takeUnknownRelease() {
         boolean unknown = unknownRelease;
         unknownRelease = false;

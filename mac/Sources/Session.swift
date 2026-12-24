@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -123,13 +124,11 @@ final class Session: ObservableObject {
     private var swipeBounds: CGRect?
     private static let swipeChecks = DisplaySwipeChecks()
     static func canTargetSwipe(_ bounds: CGRect) -> Bool { swipeChecks.allows(bounds) }
-    @discardableResult
-    static func beginSwipeCheck(_ bounds: CGRect, completion: @escaping (String) -> Void) -> Bool {
-        guard CGPreflightPostEventAccess(), tabletDesktopAvailable() else { return false }
-        return swipeChecks.arm(bounds,completion:completion)
+    static func selectSwipeTarget(_ bounds: CGRect, approved: [CGDirectDisplayID],
+                                  observe: @escaping (SwipeObservation) -> Void) {
+        swipeChecks.select(bounds, approved:approved, observe:observe)
     }
     static func cancelSwipeCheck(reset: Bool = false) { swipeChecks.abort(reset:reset) }
-    static func pauseSwipeCheck() -> Bool { swipeChecks.pause() }
     let meter = MotionMeter()
     var fraction: Double { meter.reading.fraction }
     var label: String { meter.reading.label }
@@ -248,7 +247,7 @@ final class Session: ObservableObject {
         lastEvent = output.progress
         meter.reading = MotionReading(fraction:phase.terminal ? 0 : p, frames:frames+1, label:output.step.name)
         if phase.terminal {
-            if live, let swipeBounds { Self.swipeChecks.complete(swipeBounds,committed:phase == .end) }
+            if live, let swipeBounds { Self.swipeChecks.complete(swipeBounds) }
             let elapsed = Int((clock-started)*1000)
             let cost = String(format:"%.2f",slowestEvent*1000)
             let reason = (finish ?? .playback).rawValue
@@ -508,9 +507,37 @@ final class Session: ObservableObject {
     }
 }
 
-// Dock may ignore the point even when CGEvent readback succeeds. Require one
-// explicit, user-driven test per display and layout. Only local blank panels
-// observe Space membership. No user window or screen contents are inspected.
+enum SwipeObservation: Equatable {
+    case started, unchanged, onTarget, offTarget
+}
+
+// Compare only our empty panels' Space membership. A cancelled swipe or a
+// desktop boundary can leave every screen unchanged. Neither blocks a retry.
+struct SwipeRoute {
+    let target: CGDirectDisplayID
+    let approved: Set<CGDirectDisplayID>
+    private(set) var disabled = false
+
+    init(target: CGDirectDisplayID, approved: [CGDirectDisplayID]) {
+        self.target = target
+        self.approved = Set(approved)
+    }
+
+    func permits(_ connected: [CGDirectDisplayID], separate: Bool, vertical: Bool) -> Bool {
+        guard !disabled, approved.contains(target), Set(connected) == approved,
+              connected.count == approved.count else { return false }
+        return connected.count == 1 || (separate && !vertical)
+    }
+
+    mutating func observe(_ changed: [CGDirectDisplayID]) -> SwipeObservation {
+        if changed.contains(where: { $0 != target }) { disabled = true }
+        if disabled { return .offTarget }
+        return changed.isEmpty ? .unchanged : .onTarget
+    }
+}
+
+// A selection binds the current grant to the physical layout. The first
+// real horizontal gesture starts observation without a separate trial.
 @MainActor
 private final class DisplaySwipeChecks {
     private struct Screen: Equatable {
@@ -530,40 +557,49 @@ private final class DisplaySwipeChecks {
             pixels = CGSize(width:CGDisplayPixelsWide(id),height:CGDisplayPixelsHigh(id))
         }
     }
-    private enum State { case armed, moving, settling }
-    private struct Trial {
-        let screen: Screen
-        let markers: [NSPanel]
-        let callback: (String) -> Void
-        var state = State.armed
-        var pointer: CGPoint?
-    }
-    private var trial: Trial?
-    private var deadline: Task<Void,Never>?
+    private var route: SwipeRoute?
     private var layout = [Screen]()
-    private var passed = Set<CGDirectDisplayID>()
+    private var blocked = Set<CGDirectDisplayID>()
+    private var markers = [NSPanel]()
+    private var observedTarget = false
+    private var onObservation: ((SwipeObservation) -> Void)?
+    private var deadline: Task<Void,Never>?
+    private var changes: AnyCancellable?
+    private var generation = 0
 
-    private func lookup(_ bounds: CGRect) -> Screen? {
+    private func displays() -> [Screen] {
         let screens = NSScreen.screens
-        let current = screens.compactMap(Screen.init).sorted { $0.id < $1.id }
-        if layout != current || current.count != screens.count {
-            layout = current
-            abort(reset:true)
+        let valid = screens.compactMap(Screen.init).sorted { $0.id < $1.id }
+        return valid.count == screens.count ? valid : []
+    }
+
+    func select(_ bounds: CGRect, approved: [CGDirectDisplayID],
+                observe: @escaping (SwipeObservation) -> Void) {
+        abort(reset:false)
+        layout = displays()
+        guard let screen = layout.first(where:{ $0.bounds == bounds }) else { return }
+        route = SwipeRoute(target:screen.id,approved:approved)
+        onObservation = observe
+    }
+
+    func allows(_ bounds: CGRect, vertical: Bool = false) -> Bool {
+        guard let route, !blocked.contains(route.target), displays() == layout,
+              layout.contains(where:{ $0.id == route.target && $0.bounds == bounds }) else { return false }
+        return route.permits(layout.map(\.id),separate:NSScreen.screensHaveSeparateSpaces,vertical:vertical)
+    }
+
+    func begin(_ bounds: CGRect, vertical: Bool) -> Bool {
+        guard allows(bounds,vertical:vertical) else { return false }
+        if layout.count == 1 { return true }
+        deadline?.cancel()
+        deadline = nil
+        if !markers.isEmpty {
+            // Reuse the observation through rapid reversals. No input is
+            // queued while waiting for Dock to finish an animation.
+            evaluate(final:false)
+            return !markers.isEmpty
         }
-        guard current.count == screens.count, current.count == 1 || NSScreen.screensHaveSeparateSpaces else { return nil }
-        return current.first { $0.bounds == bounds }
-    }
-
-    func allows(_ bounds: CGRect) -> Bool {
-        guard let screen = lookup(bounds) else { return false }
-        if let trial { return trial.screen == screen && trial.state != .settling }
-        return layout.count == 1 || passed.contains(screen.id)
-    }
-
-    func arm(_ bounds: CGRect, completion: @escaping (String) -> Void) -> Bool {
-        guard let target = lookup(bounds), layout.count > 1, trial == nil else { return false }
-        passed.remove(target.id)
-        let markers = layout.map { screen in
+        markers = layout.map { screen in
             let point = CGRect(x:screen.frame.midX,y:screen.frame.midY,width:2,height:2)
             let panel = NSPanel(contentRect:point,styleMask:[.borderless,.nonactivatingPanel],
                                 backing:.buffered,defer:false)
@@ -578,82 +614,65 @@ private final class DisplaySwipeChecks {
             return panel
         }
         guard markers.allSatisfy({ $0.isOnActiveSpace }) else {
-            markers.forEach { $0.orderOut(nil) }
+            finish(.offTarget)
             return false
         }
-        trial = Trial(screen:target,markers:markers,callback:completion)
-        after(15) { $0.finish("验证已超时，请重新验证目标屏幕。") }
+        let revision = generation
+        changes = NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.activeSpaceDidChangeNotification)
+            .receive(on:RunLoop.main).sink { [weak self] _ in
+                guard let self, self.generation == revision else { return }
+                self.evaluate(final:false)
+            }
+        onObservation?(.started)
         return true
     }
 
-    func begin(_ bounds: CGRect, vertical: Bool) -> Bool {
-        guard allows(bounds) else { return false }
-        if layout.count == 1 { return true }
-        // Mission Control can affect every display. A successful horizontal
-        // test is not evidence that app exposé has the same routing.
-        guard !vertical else { return false }
-        guard let test = trial else { return true }
-        guard test.state == .armed else { return false }
-        guard let pointer = CGEvent(source:nil)?.location,
-              layout.contains(where:{ $0.id != test.screen.id && $0.bounds.contains(pointer) }),
-              test.markers.allSatisfy({ $0.isOnActiveSpace }) else {
-            finish("验证需要鼠标停在另一块屏幕。请重新验证。")
-            return false
-        }
-        trial?.pointer = pointer
-        trial?.state = .moving
-        after(32) { $0.finish("手势未完成，请重新验证。") }
-        return true
+    private func changedScreens() -> [CGDirectDisplayID] {
+        zip(layout,markers).compactMap { $1.isOnActiveSpace ? nil : $0.id }
     }
 
-    func complete(_ bounds: CGRect, committed: Bool) {
-        guard let test = trial, test.state == .moving, test.screen.bounds == bounds else { return }
-        guard committed else { finish("手势已取消，请重新验证。"); return }
-        trial?.state = .settling
-        after(1.1) { $0.evaluate(bounds) }
-    }
-
-    private func evaluate(_ bounds: CGRect) {
-        guard let screen = lookup(bounds), let test = trial, test.state == .settling else {
-            finish("屏幕布局已变化，请重新验证。")
-            return
-        }
-        let changed = zip(layout,test.markers).compactMap { $1.isOnActiveSpace ? nil : $0.id }
-        guard let pointer = CGEvent(source:nil)?.location, test.pointer == pointer, changed == [screen.id] else {
-            finish("未证实独立切换目标屏幕，已停用三指切换。点按与滚动仍可用。")
-            return
-        }
-        passed.insert(screen.id)
-        finish("目标屏幕独立切换验证通过。")
-    }
-
-    private func after(_ seconds: Double, _ action: @escaping (DisplaySwipeChecks) -> Void) {
+    func complete(_ bounds: CGRect) {
+        guard !markers.isEmpty, layout.contains(where: { $0.id == route?.target && $0.bounds == bounds }) else { return }
         deadline?.cancel()
+        let revision = generation
         deadline = Task { [weak self] in
-            try? await Task.sleep(nanoseconds:UInt64(seconds*1_000_000_000))
-            guard !Task.isCancelled, let self else { return }
-            action(self)
+            try? await Task.sleep(nanoseconds:1_100_000_000)
+            guard !Task.isCancelled, let self, self.generation == revision else { return }
+            self.evaluate(final:true)
         }
     }
 
-    private func finish(_ result: String) {
-        let callback = trial?.callback
-        abort(reset:false)
-        callback?(result)
+    private func evaluate(final: Bool) {
+        guard !markers.isEmpty, route != nil else { return }
+        guard displays() == layout else { finish(.offTarget); return }
+        let changed = changedScreens()
+        guard let result = route?.observe(changed) else { return }
+        if result == .offTarget { finish(.offTarget); return }
+        if result == .onTarget { observedTarget = true }
+        if final { finish(observedTarget ? .onTarget : .unchanged) }
+    }
+
+    private func finish(_ result: SwipeObservation) {
+        if result == .offTarget, let id = route?.target { blocked.insert(id) }
+        clearMarkers()
+        onObservation?(result)
+    }
+
+    private func clearMarkers() {
+        generation &+= 1
+        deadline?.cancel()
+        deadline = nil
+        changes = nil
+        observedTarget = false
+        markers.forEach { $0.orderOut(nil) }
+        markers.removeAll()
     }
 
     func abort(reset: Bool) {
-        deadline?.cancel()
-        deadline = nil
-        trial?.markers.forEach { $0.orderOut(nil) }
-        trial = nil
-        if reset { passed.removeAll() }
-    }
-
-    // An armed check has no fingers down. Settling only observes the local
-    // markers. Keep their original deadlines, never resume an active swipe.
-    func pause() -> Bool {
-        if trial?.state == .moving { abort(reset:false) }
-        return trial != nil
+        clearMarkers()
+        route = nil
+        onObservation = nil
+        layout = []
+        if reset { blocked.removeAll() }
     }
 }

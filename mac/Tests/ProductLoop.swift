@@ -57,7 +57,7 @@ struct ProductLoop {
         var directed = false
         var gate = ProductGate()
         var ignoredDuplicate = false
-        var requestedVerification = false
+        var enabled = false
         var gap = ControlGap()
         udp = try LiveSocket(host) {
             udp.read { peer,data in
@@ -92,14 +92,9 @@ struct ProductLoop {
                 guard ignoredDuplicate, let id = msg.id, let epoch = msg.epoch, let frame = msg.frame else { return false }
                 gate.render(id,epoch:epoch,frame:frame)
                 guard gate.unlock(epoch:19,sent:true,recent:true) else { return false }
-                let offer = gate.state(live:true,swipe:false,checking:false,verify:true)
+                let offer = gate.state(live:true,swipe:true)
+                enabled = true
                 return lan.send(cipher.seal("control",offer)!)
-            }
-            if msg.t == "verify" {
-                guard gate.matchesVerification(msg), !requestedVerification else { return false }
-                requestedVerification = true
-                let trial = gate.state(live:true,swipe:true,checking:true)
-                return lan.send(cipher.seal("control",trial)!)
             }
             guard msg.t == "edit", msg.seq == 1, msg.epoch == 18,
                   msg.text == "北京🇨🇳", msg.op == "insert" else { return false }
@@ -121,13 +116,13 @@ struct ProductLoop {
             if !java.isRunning { break }
         }
         if java.isRunning { java.terminate(); throw LabFailure("TLP1 timeout") }
-        guard java.terminationStatus == 0, edited, directed, ignoredDuplicate, requestedVerification, gap.tapped else {
+        guard java.terminationStatus == 0, edited, directed, ignoredDuplicate, enabled, gap.tapped else {
             throw LabFailure("TLP1 mismatch")
         }
         lan.stop()
         udp.stop()
         print("TLP1 Swift ↔ Java · LAN 有序流、中文与 emoji、独立三指 UDP、忽略过期恢复请求通过")
         print("TLP1 Swift ↔ Java · 762 ms 控制丢包后同代恢复、首个新点按通过")
-        print("TLP1 Swift ↔ Java · 首帧放行后发起同屏验证请求通过")
+        print("TLP1 Swift ↔ Java · 首帧放行即允许直接横滑通过")
     }
 }
