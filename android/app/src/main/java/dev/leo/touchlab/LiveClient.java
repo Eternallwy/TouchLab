@@ -172,6 +172,8 @@ final class LiveClient {
     private int pointerEpoch;
     private boolean product, allowSwipe;
     private int inputEpoch, lastTap;
+    private long inputRevision;
+    private boolean unknownRelease;
 
     synchronized void enableProduct() {
         if (started) throw new IllegalStateException();
@@ -180,6 +182,12 @@ final class LiveClient {
     synchronized boolean product() { return product; }
     synchronized long clientId() { return videoPeer; }
     synchronized int lastTap() { return lastTap; }
+    synchronized long inputRevision() { return inputRevision; }
+    synchronized boolean takeUnknownRelease() {
+        boolean unknown = unknownRelease;
+        unknownRelease = false;
+        return unknown;
+    }
 
     // Revocation and the worker's last pre-write check take the same lock.
     // A revoked stroke never gains the epoch of a subsequent selection.
@@ -530,7 +538,7 @@ final class LiveClient {
         private long sent, received, maxAck;
         private long lastReply = now(), nextPing = lastReply, start = lastReply;
         private long nextActive, lastActive, nextTerminal;
-        private long refreshFloor, readyAt, moveProbeFloor;
+        private long refreshFloor, readyAt, idleProbeFloor, firstIdleEcho;
         private long lastIdle;
         private int current, helloAttempts;
         private int capability = product ? 3 : 2;
@@ -559,6 +567,8 @@ final class LiveClient {
                 long delay = dispatch();
                 if (closing) break;
                 if (connected) delay = Math.min(delay,lastReply+(refreshing ? LINK_TIMEOUT_MS : probeMs)-now());
+                if (product && connected && !refreshing && localVideoPort!=0 && lastInputAck!=0)
+                    delay = Math.min(delay,lastInputAck+REFRESH_MS-now());
                 selected.select(Math.max(1,delay));
                 selected.selectedKeys().clear();
                 for (int n=0; n<32 && !closing && !bye; n++) {
@@ -583,12 +593,31 @@ final class LiveClient {
             return reason;
         }
 
+        // The first packet after a gap may quote a pre-pause Mac response.
+        // Drop the queue before sending IDLE, which can cancel a gesture.
+        // Called under the connection lock on both dispatch and receive.
+        private boolean pauseProduct(long t,Stroke head) {
+            if (!product || localVideoPort==0 || !connected || refreshing || overflow
+                    || idleProbeFloor!=0 || t-lastReply>=probeMs
+                    || (head!=null && t-head.started>=HOLD_LIMIT_MS)
+                    || (!inputStale(t) && (head==null || !head.expired(t)))) return false;
+            recordInterruption(t,head,"输入停发，等待新心跳");
+            unknownRelease |= head!=null && head.terminalWritten;
+            clearStrokes(Drop.PAUSED);
+            current = 0;
+            lastInputAck = firstIdleEcho = 0;
+            idleProbeFloor = sent+1;
+            nextPing = t;
+            return true;
+        }
+
         // A missed terminal confirmation says nothing about whether the Mac already
         // applied the action. Retire every in-flight input before probing again.
         private boolean beginRefresh(long t) {
             synchronized (LiveClient.this) {
                 if (closing || !connected || refreshing) return false;
                 Stroke head = strokes.peekFirst();
+                if (pauseProduct(t,head)) return false;
                 // The view may have cancelled the MOVE at the same 330 ms
                 // boundary. An unsent CANCEL still carries no button state.
                 // Discard all same-display moves before probing with a new IDLE.
@@ -599,7 +628,7 @@ final class LiveClient {
                     clearStrokes(Drop.REFRESH);
                     current=0;
                     lastInputAck=0;
-                    moveProbeFloor=sent+1;
+                    idleProbeFloor=sent+1;
                     nextPing=t;
                     return false;
                 }
@@ -622,7 +651,7 @@ final class LiveClient {
                     }
                 } else return false;
                 recordInterruption(t,head,lastCause);
-                moveProbeFloor=0;
+                idleProbeFloor=firstIdleEcho=0;
                 refreshReason = head == null && !overflow ? IDLE_REFRESH :
                         head != null && head.terminalWritten ? UNKNOWN_REFRESH : 0;
                 if (refreshReason == IDLE_REFRESH) idleRefreshes++;
@@ -852,13 +881,26 @@ final class LiveClient {
             float progress = f.position/(float)SCALE;
             synchronized (LiveClient.this) {
                 if (closing || overflow) return;
-                if (moveProbeFloor!=0) {
+                if (product && connected && !refreshing && t-lastReply>=probeMs) return;
+                if (pauseProduct(t,strokes.peekFirst())) return;
+                if (idleProbeFloor!=0) {
                     // Old IDLEs, queued progress and slow replies cannot
                     // renew any lease. Silence still escalates to HELLO.
-                    if (f.ack<moveProbeFloor || request.type!=IDLE || f.type!=ECHO
+                    if (f.ack<idleProbeFloor || request.type!=IDLE || f.type!=ECHO
                             || elapsed>=REFRESH_MS || t-lastReply>=probeMs) return;
-                    moveProbeFloor=0;
-                    moveResumed++;
+                    if (product && (firstIdleEcho==0 || t-firstIdleEcho>=REFRESH_MS)) {
+                        // Only move the sequence forward. The second IDLE must
+                        // acknowledge this new reply before any fresh DOWN.
+                        if (!f.live) target(0,false);
+                        received = f.seq;
+                        maxAck = f.ack;
+                        idleProbeFloor = sent+1;
+                        firstIdleEcho = nextPing = t;
+                        return;
+                    }
+                    if (product && request.ack!=received) return;
+                    idleProbeFloor=firstIdleEcho=0;
+                    if (!product) moveResumed++;
                     freshAfter=t;
                 }
                 // Retire an interrupted gesture before any queued reply can
@@ -1000,7 +1042,10 @@ final class LiveClient {
                             else slowProgressHeld++;
                         } else if (stale || elapsed>=REFRESH_MS) lastInputAck=0;
                         else {
-                            if (lastAccepted!=0 && inputStale(t)) freshAfter=t;
+                            if (lastAccepted!=0 && inputStale(t)) {
+                                freshAfter=t;
+                                inputRevision++;
+                            }
                             lastQualifiedAt=lastInputAck=t;
                         }
                     }

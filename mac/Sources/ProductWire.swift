@@ -9,7 +9,7 @@ struct ProductWire {
         let t: String
         let epoch, token, id, frame, tap, focus, seq: UInt32?
         let text, op: String?
-        let speed: Bool?
+        let speed, held: Bool?
     }
     private let outgoing: SymmetricKey
     private let incoming: SymmetricKey
@@ -76,6 +76,19 @@ struct ProductGate {
         invalidate()
         epoch = value
     }
+    // Foreground resume is unconditional. An automatic repair may only
+    // replace the exact target that was still visible when it was requested.
+    func acceptsResume(id: UInt32?, epoch value: UInt32?) -> Bool {
+        if id == nil && value == nil { return true }
+        guard let id, let value, id > 0, value > 0 else { return false }
+        return id == request && value == epoch
+    }
+    func state(live: Bool, swipe: Bool, checking: Bool, held: Bool? = nil) -> [String:Any] {
+        var fields: [String:Any] = ["id":request,"token":token,"epoch":epoch,
+                                    "live":live,"swipe":swipe,"checking":checking]
+        if let held { fields["held"] = held }
+        return fields
+    }
     mutating func render(_ id: UInt32, epoch value: UInt32, frame number: UInt32) {
         guard !ready, request != 0, id == request, value > 0, value == epoch, number > 0 else { return }
         frame = number
@@ -84,5 +97,39 @@ struct ProductGate {
         guard !ready, frame != nil, value == epoch, sent, recent else { return false }
         ready = true
         return true
+    }
+}
+
+// A brief control outage does not retire a rendered target. Require an
+// IDLE acknowledging a Mac reply sent after the interruption before reuse.
+// Both timestamps come from the host's monotonic clock.
+struct ProductControlLease {
+    enum Receipt { case rejected, fresh, restored }
+    private var after: TimeInterval = 0
+    private var until: TimeInterval = 0
+    private(set) var held = false
+
+    func fresh(at t: TimeInterval) -> Bool { t < until }
+
+    mutating func retire(at t: TimeInterval) {
+        after = t
+        until = 0
+        held = false
+    }
+
+    mutating func holdIfNeeded(at t: TimeInterval, videoFresh: Bool) -> Bool {
+        guard !held, !fresh(at:t) || !videoFresh else { return false }
+        retire(at:t)
+        held = true
+        return true
+    }
+
+    mutating func accept(at t: TimeInterval, sentAt: TimeInterval, idle: Bool, sameDisplay: Bool) -> Receipt {
+        guard sentAt > after, sentAt <= t, t-sentAt <= LivePacket.inputLifetime else { return .rejected }
+        let restoring = held
+        if restoring && !(idle && sameDisplay) { return .rejected }
+        held = false
+        until = t + LivePacket.inputLifetime
+        return restoring ? .restored : .fresh
     }
 }

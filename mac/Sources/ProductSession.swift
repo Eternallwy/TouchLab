@@ -20,7 +20,7 @@ final class ProductSession: ObservableObject {
     private var paused = false
     private var lastPing: TimeInterval = 0
     private var lastPong: TimeInterval = 0
-    private var lastControl: TimeInterval = 0
+    private var controlLease = ProductControlLease()
     private var needsRecovery = false
     private var activeTap: UInt32 = 0
     private var activeFocus: UInt32 = 0
@@ -67,6 +67,7 @@ final class ProductSession: ObservableObject {
         }
         video.onGeneration = { [weak self] in self?.newTarget() }
         video.onTopology = { [weak self] in self?.topologyChanged() }
+        video.onInputExpired = { [weak self] in self?.holdIfNeeded(at:$0,videoFresh:false) }
     }
 
     private func fail(_ reason: String = "会话通道中断，请重新扫码。") {
@@ -83,6 +84,7 @@ final class ProductSession: ObservableObject {
         lan = nil
         video.onGeneration = nil
         video.onTopology = nil
+        video.onInputExpired = nil
         video.product = false
         video.preferSpeed = false
         Session.cancelSwipeCheck(reset:true)
@@ -194,6 +196,7 @@ final class ProductSession: ObservableObject {
             suspend()
             message = "Pad 已暂停操作"
         case "resume":
+            guard gate.acceptsResume(id:m.id,epoch:m.epoch) else { return true }
             paused = false
             if chosen != nil { reselect() } else { announce() }
         case "ask":
@@ -267,6 +270,7 @@ final class ProductSession: ObservableObject {
     }
 
     func suspend() {
+        controlLease.retire(at:now)
         gate.invalidate()
         checking = false
         cancel?()
@@ -280,15 +284,13 @@ final class ProductSession: ObservableObject {
         // HELLO can race the first frame. Even a not-yet-rendered target
         // must be reconstructed after the next fresh control round trip.
         if gate.token != 0 && chosen != nil && video.sharing { needsRecovery = true }
-        lastControl = 0
         suspend()
         message = "网络波动，正在恢复…"
     }
 
-    private func state() -> [String:Any] {
+    private func state(held: Bool? = nil) -> [String:Any] {
         let swipe = chosen.map { Session.canTargetSwipe($0.geometry) } ?? false
-        return ["id":gate.request,"token":gate.token,"epoch":gate.epoch,"live":session.direct,
-                "swipe":swipe,"checking":checking]
+        return gate.state(live:session.direct,swipe:swipe,checking:checking,held:held)
     }
 
     private func newTarget() {
@@ -300,19 +302,51 @@ final class ProductSession: ObservableObject {
         send("target",state())
     }
 
-    func freshControl(_ t: TimeInterval) {
-        lastControl = t
+    private func holdIfNeeded(at t: TimeInterval, videoFresh: Bool = true) {
+        guard active, controlling, gate.ready,
+              controlLease.holdIfNeeded(at:t,videoFresh:videoFresh) else { return }
+        controlling = false
+        mesh?.phase(.controlHeld)
+        message = "控制已暂停，等待网络恢复…"
+        // Keep the displayed generation, but retire all input including
+        // pending AX operations and any verification in progress.
+        Session.cancelSwipeCheck()
+        cancel?()
+        focus.revoke()
+        checking = false
+        send("control",state(held:true))
+    }
+
+    func freshControl(_ t: TimeInterval, sentAt: TimeInterval, packet: LivePacket) -> Bool {
+        guard active, !paused else { return false }
+        let idle = packet.kind == .idle && packet.stroke == 0
+        if !idle {
+            guard gate.ready, session.direct,
+                  (packet.pointer?.epoch ?? packet.swipeEpoch) == gate.epoch else { return false }
+        }
+        let sameDisplay = !controlLease.held || (gate.ready && session.direct && chosen != nil &&
+            video.activeScreen == chosen && video.inputBounds(for:gate.epoch,at:t) != nil)
+        switch controlLease.accept(at:t,sentAt:sentAt,idle:idle,sameDisplay:sameDisplay) {
+        case .rejected: return false
+        case .restored:
+            controlling = true
+            message = "控制中"
+            mesh?.phase(.controlRestored)
+            send("control",state(held:false))
+        case .fresh: break
+        }
         if needsRecovery && !paused && chosen != nil && video.recentFeedback {
             needsRecovery = false
             reselect()
         }
         unlock()
+        return true
     }
 
     private func unlock() {
         guard !paused, active, let screen = chosen, let frame = gate.frame, !gate.ready,
               video.inputBounds(for:gate.epoch,at:now) != nil,
-              gate.unlock(epoch:video.epoch,sent:video.transmitted(frame),recent:now-lastControl<0.45)
+              gate.unlock(epoch:video.epoch,sent:video.transmitted(frame),recent:controlLease.fresh(at:now))
         else { return }
         mesh?.phase(.unlocked)
         target = screen
@@ -326,7 +360,7 @@ final class ProductSession: ObservableObject {
 
     func canInput(_ epoch: UInt32) -> Bool {
         active && controlling && session.direct && !paused && gate.ready && epoch == gate.epoch &&
-            now < authorizedUntil && now-lastControl < 0.45 && now-lastPong < 10 &&
+            now < authorizedUntil && controlLease.fresh(at:now) && now-lastPong < 10 &&
             video.inputBounds(for:epoch,at:now) != nil
     }
 
@@ -385,10 +419,8 @@ final class ProductSession: ObservableObject {
         if t >= authorizedUntil || t-lastPong >= 10 { fail("连接已过期，请重新扫码。"); return }
         if greeted && t-lastPing >= 2 { lastPing = t; send("ping") }
         if asking && t >= requestUntil { asking = false; notice("Mac 未允许控制") }
-        if controlling && !session.direct { fail("控制权限已撤销。"); return }
-        if gate.ready && t-lastControl >= 0.45 {
-            recovering()
-        }
+        if (controlling || controlLease.held) && !session.direct { fail("控制权限已撤销。"); return }
+        holdIfNeeded(at:t)
         if announced && !video.subscribed { fail("画面通道已断开。"); return }
         if announced && !video.sharing && chosen != nil && !paused && !needsRecovery {
             fail(video.note)

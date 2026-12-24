@@ -8,6 +8,9 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 /** Only the Swift loopback executable supplies this ephemeral invitation. */
 public final class ProductProbe {
@@ -24,8 +27,38 @@ public final class ProductProbe {
         assert new String(cipher.open(reply), StandardCharsets.UTF_8).contains(expected);
     }
 
+    private static void await(BooleanSupplier ready) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (!ready.getAsBoolean()) {
+            if (System.nanoTime() >= deadline) throw new AssertionError("TLP1 control timeout");
+            Thread.sleep(2);
+        }
+    }
+
+    private static void controlGap(String pairing) throws Exception {
+        CountDownLatch tapped = new CountDownLatch(1);
+        LiveClient client = new LiveClient((state,info,rtt,live,progress) -> {
+            if (LiveClient.POINTER_DONE.equals(info)) tapped.countDown();
+        },32011,true);
+        try {
+            client.enableProduct();
+            client.connect(pairing);
+            client.target(19,true);
+            await(() -> client.canControl(19));
+            await(client::inputPaused);
+            assert !client.acceptsDown(0);
+            await(() -> client.canControl(19) && client.acceptsDown(0));
+            assert !client.acceptsDown(1000);
+            client.pointer(DirectTouch.TAP,LiveClient.POINTER_FINISH,19,true,.5f,.5f,.5f,.5f);
+            assert tapped.await(2,TimeUnit.SECONDS) : "first tap after control gap";
+        } finally {
+            client.close();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
-        LiveWire.Invite invite = new LiveWire.Invite(new BufferedReader(new InputStreamReader(System.in)).readLine());
+        String pairing = new BufferedReader(new InputStreamReader(System.in)).readLine();
+        LiveWire.Invite invite = new LiveWire.Invite(pairing);
         if (!invite.peer.getAddress().isLoopbackAddress()) throw new IllegalArgumentException();
         SessionCipher cipher = new SessionCipher(invite.key, 11);
         try (Socket s = new Socket(); DatagramSocket udp = new DatagramSocket()) {
@@ -37,6 +70,10 @@ public final class ProductProbe {
             udp.send(new DatagramPacket(action, action.length, invite.peer));
             exchange(cipher, s, "{\"t\":\"edit\",\"seq\":1,\"op\":\"insert\",\"n\":2,\"epoch\":18,\"text\":\"北京🇨🇳\"}",
                     "\"ok\":true");
+            // Two ordered messages refer to the same interrupted picture.
+            exchange(cipher, s, "{\"t\":\"resume\",\"id\":1,\"epoch\":18,\"n\":3}", "\"epoch\":19");
+            exchange(cipher, s, "{\"t\":\"resume\",\"id\":1,\"epoch\":18,\"n\":4}", "\"t\":\"ping\"");
         }
+        controlGap(pairing);
     }
 }

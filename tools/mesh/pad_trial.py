@@ -44,6 +44,7 @@ MESSAGE = {
 _PHASES = set(MESSAGE) | {
     "enrollment-issued", "host-terminating", "host-inactive",
     "session-hello", "session-screens", "session-target", "session-rendered", "session-ready",
+    "session-control-held", "session-control-restored",
     "session-focus", "session-edited", "session-rejected", "session-swipe-ok", "session-swipe-disabled",
     "ready", "closed", "video-subscribed", "share-approved", "capture-started",
     "share-unavailable", "share-permission", "capture-failed", "first-frame-sent",

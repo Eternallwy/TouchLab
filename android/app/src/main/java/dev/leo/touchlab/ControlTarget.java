@@ -20,8 +20,8 @@ final class ControlTarget {
 
     private Screen[] screens = new Screen[0];
     private int request, desired, epoch, visible, sent, tap, focus, nextEdit, lastEdit;
-    private int renderedEpoch, renderedFrame;
-    private boolean target, ready, live, swipe, needsResume;
+    private int renderedEpoch, renderedFrame, interruptedRequest, interruptedEpoch;
+    private boolean target, ready, live, swipe, needsResume, inputPaused, held;
 
     int count() { return screens.length; }
     Screen at(int i) { return screens[i]; }
@@ -36,7 +36,10 @@ final class ControlTarget {
     boolean ready() { return ready; }
     boolean live() { return live; }
     boolean swipe() { return swipe; }
-    boolean active() { return ready && live; }
+    boolean interrupted() { return interruptedRequest != 0; }
+    boolean inputPaused() { return inputPaused; }
+    boolean held() { return held; }
+    boolean active() { return ready && live && !inputPaused && !interrupted(); }
     int tap() { return tap; }
     int focus() { return focus; }
     int outstanding() { return nextEdit - lastEdit; }
@@ -49,20 +52,62 @@ final class ControlTarget {
         screens = entries.clone();
         epoch = revision;
         live = control;
-        desired = visible = 0;
+        desired = visible = interruptedRequest = interruptedEpoch = 0;
         suspend();
         return true;
     }
 
     void suspend() {
-        ready = target = swipe = needsResume = false;
+        ready = target = swipe = needsResume = inputPaused = held = false;
         sent = 0;
         blur();
+    }
+
+    // Missing a control echo invalidates the touch and editor, not the
+    // authenticated picture. A new echo cannot revive either old input.
+    void pauseInput() {
+        if (!active()) return;
+        inputPaused = true;
+        blur();
+    }
+
+    // Only an ordered host update for a confirmed control target can lift
+    // this hold. A normal swipe permission update or UDP echo cannot.
+    boolean hold(int id,int token,int generation,boolean control,boolean gestures,boolean next) {
+        if (!ready || !live || !control || interrupted() || id != request || generation != epoch
+                || token != desired || token != visible || held == next) return false;
+        if (next) pauseInput();
+        held = next;
+        swipe = gestures;
+        return true;
+    }
+
+    boolean resumeInput(int generation,boolean validPicture,boolean freshControl) {
+        if (!inputPaused || held || !ready || !live || interrupted() || visible != desired
+                || generation != epoch || !validPicture || !freshControl) return false;
+        inputPaused = false;
+        return true;
+    }
+
+    void interrupt() {
+        if (desired == 0 || interrupted()) return;
+        interruptedRequest = request;
+        interruptedEpoch = epoch;
+        suspend();
+    }
+
+    // A host-initiated replacement may have arrived before the UDP channel
+    // recovered. Keep its first rendered frame for the normal handshake.
+    boolean finishInterruption() {
+        boolean replaced = target && request == interruptedRequest && epoch > interruptedEpoch && !needsResume;
+        interruptedRequest = interruptedEpoch = 0;
+        return replaced;
     }
 
     int select(int token) {
         if (find(token) == null || request == Integer.MAX_VALUE) throw new IllegalArgumentException();
         suspend();
+        interruptedRequest = interruptedEpoch = 0;
         desired = token;
         return ++request;
     }
@@ -91,19 +136,19 @@ final class ControlTarget {
         if (sent != 0) needsResume = true;
         renderedEpoch = renderedFrame = 0;
         sent = 0;
-        ready = false;
+        ready = inputPaused = held = false;
         blur();
         return needsResume;
     }
 
     int frameToConfirm() {
-        if (!target || needsResume || sent != 0 || renderedEpoch != epoch || renderedFrame == 0) return 0;
+        if (!target || interrupted() || needsResume || sent != 0 || renderedEpoch != epoch || renderedFrame == 0) return 0;
         sent = renderedFrame;
         return sent;
     }
 
     boolean confirm(int id,int generation,boolean control,boolean gestures) {
-        if (!target || id != request || generation != epoch || sent == 0 || renderedEpoch != epoch
+        if (!target || interrupted() || id != request || generation != epoch || sent == 0 || renderedEpoch != epoch
                 || control != live) return false;
         ready = true;
         swipe = gestures;

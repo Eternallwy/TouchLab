@@ -260,6 +260,7 @@ final class LiveMesh {
         case noSTUN = "mac-discovery 0 0", noCandidate = "mac-discovery 1 0", hasCandidate = "mac-discovery 1 1"
         case hello = "session-hello", offered = "session-screens", target = "session-target"
         case rendered = "session-rendered", unlocked = "session-ready", focus = "session-focus"
+        case controlHeld = "session-control-held", controlRestored = "session-control-restored"
         case edit = "session-edited", deniedEdit = "session-rejected", swipeVerified = "session-swipe-ok"
         case swipeFailed = "session-swipe-disabled"
         case subscribed = "video-subscribed"

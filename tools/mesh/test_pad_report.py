@@ -425,6 +425,28 @@ class PadReportTests(unittest.TestCase):
         self.assertIn("渲染回执 1 次", report)
         self.assertIn("操作状态确认 0 次", report)
 
+    def test_control_holds_distinct_from_restarts_and_video_pauses(self):
+        self.write("phases.log", "1 TL_PHASE session-target\n2 TL_PHASE capture-started\n"
+                   "3 TL_PHASE session-control-held\n3.4 TL_PHASE session-control-restored\n"
+                   "4 TL_PHASE session-rejected\n5 TL_PHASE session-control-held\n"
+                   "6 TL_PHASE session-control-restored private_key\n7 TL_PHASE video-paused\n")
+        report = summarize(self.root)
+        self.assertIn("暂停输入 2 次，沿用原画面恢复控制 1 次", report)
+        self.assertIn("启动采集 1 次，暂停视频 1 次，拒绝编辑 1 次", report)
+        self.assertNotIn("private_key", report)
+
+    def test_pad_recovery_counters_are_optional_and_bounded(self):
+        counts = "持续时间 1 秒\nPAD_SESSION frame=3 control=3 focus=4 edited=10 rejected=1 ime=4 imeMaxMs=307"
+        extra = " inputPauses=2 autoResume=0 earlyTarget=1"
+        def report(suffix):
+            self.write("samples.jsonl", json.dumps(dict(begin=1, end=2, counts=counts+suffix)))
+            return summarize(self.root)
+        self.assertIn("编辑确认 10 次", report(""))
+        self.assertNotIn("Pad 暂停输入", report(""))
+        self.assertIn("Pad 暂停输入 2 次，自动请求新画面 0 次，提前收到新画面通知并跳过恢复请求 1 次", report(extra))
+        for tail in (" secret", "234567890123", "１"):
+            self.assertNotIn("Pad 暂停输入", report(extra+tail))
+
     def test_no_surface_timestamps(self):
         self.trial(False)
         report = summarize(self.root)

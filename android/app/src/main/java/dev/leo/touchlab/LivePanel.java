@@ -110,7 +110,8 @@ final class LivePanel {
     }
     boolean active() { return client!=null || mesh!=null || claim!=null; }
     boolean inputPaused() { return client!=null && !client.recovering() && client.inputPaused(); }
-    boolean recovering() { return confirming || (client!=null && (client.recovering() || client.inputPaused())); }
+    boolean reconnecting() { return confirming || (client!=null && client.recovering()); }
+    boolean recovering() { return reconnecting() || (client!=null && client.inputPaused()); }
     boolean acceptsDown(long down) {
         return (!product || desktop!=null && desktop.touchAllowed()) && !confirming && client!=null && client.acceptsDown(SystemClock.uptimeMillis()-down);
     }

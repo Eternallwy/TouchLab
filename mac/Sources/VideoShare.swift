@@ -99,11 +99,12 @@ final class VideoShare: ObservableObject {
     private(set) var epoch: UInt32 = 1
     var onRetire: (() -> Void)?
     var onSubscribe: (() -> Void)?
-    var recentFeedback: Bool { subscribed && now-heard < 1.2 }
+    var recentFeedback: Bool { subscribed && suspendedAt == nil && now-heard < 1.2 }
     var product = false
     var preferSpeed = false
     var onGeneration: (() -> Void)?
     var onTopology: (() -> Void)?
+    var onInputExpired: ((TimeInterval) -> Void)?
     var activeScreen: Screen? { sharing && allowed.indices.contains(index) ? allowed[index] : nil }
     func transmitted(_ number: UInt32) -> Bool { sender?.transmitted(number) == true }
     private let refresh = SwipeRefresh()
@@ -168,11 +169,15 @@ final class VideoShare: ObservableObject {
     private var observer: AnyCancellable?
     #endif
 
+    private func confirmedForInput(at t: TimeInterval) -> Bool {
+        confirmedAt > 0 && t-confirmedAt < 0.75
+    }
+
     // Only the frozen, published display can receive direct touches. Selection
     // in the picker or an old subscription alone cannot authorize input.
     func inputBounds(for generation: UInt32, at t: TimeInterval) -> CGRect? {
         guard generation == epoch, subscribed, sharing, allowed.indices.contains(index),
-              confirmedAt > 0, t-confirmedAt < 0.75, sender?.hasSentFrame == true else { return nil }
+              confirmedForInput(at:t), sender?.hasSentFrame == true else { return nil }
         #if LOOPBACK_TEST
         return index == 0 ? CGRect(x:0,y:0,width:1512,height:982) : CGRect(x:-2560,y:-120,width:2560,height:1440)
         #else
@@ -543,6 +548,12 @@ final class VideoShare: ObservableObject {
             note = "画面已暂停，等待原设备重新确认…"
             stats = ""
             return
+        }
+        // read() polls before accepting fresh feedback. A delayed packet
+        // must not silently bridge a lapse in the input lease between ticks.
+        if product && confirmedAt > 0 && !confirmedForInput(at:t) {
+            confirmedAt = 0
+            onInputExpired?(t)
         }
         if queuedKey && sender != nil && t-lastKey >= 0.10 { requestKey(t) }
         guard let sender, t-lastStats >= 1 else { return }

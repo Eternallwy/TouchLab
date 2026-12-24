@@ -37,6 +37,7 @@ class TrialTest(unittest.TestCase):
     def test_phase_schema(self):
         valid = ["app-ready screen-ok control-unconfirmed", "first-frame-ack",
                  "grant-confirm", "grant-scope-changed", "session-ready", "session-edited",
+                 "session-control-held", "session-control-restored",
                  "mac-p2p 0 0 12 0 2 2",
                  "parallel 40 2 0 7 12 60", "train 50 9 2 46 50782 3",
                  "burst 9 314123 1 2 5678 5", "split 3 12800 92000 140000 380000 620000",
@@ -49,6 +50,7 @@ class TrialTest(unittest.TestCase):
                  "pipeline 0 0 0 0 0 0", "capture 250 5 1 4 12 20", "encode 54 7 0 42 504 101",
                  "admission 12 334 12 8 7 2", "error registration"]
         bad = ["grant-confirm device", "session-edited text", "live-on private_key",
+               "session-control-held device", "session-control-restored 1",
                "no-secret-allowed", "recovery 1 1 1 1 1", "recovery 2 3 4 5 6 7 8",
                "mac-p2p 1 2 3 4 5 3", "mac-p2p 1 2 3 4 1 0 secret",
                "udp-flow 1 2 3 4 5 6", "udp-flow 1 2 3 4 5 6 7 secret","mac-udp 0 1 2",

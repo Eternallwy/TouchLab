@@ -34,10 +34,11 @@ struct LivePacket: Equatable {
     }
 
     // A delayed heartbeat may prove liveness, never grant control.
+    static let inputLifetime: TimeInterval = 0.45
     enum Ack { case fresh, heartbeat, expired }
     func checkAck(age: TimeInterval, mesh: Bool) -> Ack {
         guard age >= 0 else { return .expired }
-        if age <= 0.45 { return .fresh }
+        if age <= Self.inputLifetime { return .fresh }
         guard mesh, age <= 2.4, kind == .idle, stroke == 0, !live,
               pointer == nil, position == 0, axis == 0 else { return .expired }
         return .heartbeat
@@ -148,6 +149,12 @@ struct LiveInputOrder {
 
     mutating func modeChanged() { live = nil }
 
+    // Never let a retry of input refused during a hold start a new stroke
+    // in either recognizer, even if its next packet carries a fresh ACK.
+    mutating func retire(_ id: UInt32) {
+        sealedThrough = max(sealedThrough,id)
+    }
+
     mutating func admit(_ p: LivePacket, live mode: Bool) -> Bool {
         guard p.stroke > sealedThrough, p.stroke >= latest else { return false }
         if p.stroke == latest { return pointer == (p.pointer != nil) }
@@ -160,7 +167,7 @@ struct LiveInputOrder {
     // Called only after HELLO has cancelled active input. The query itself
     // never runs the sink. A higher stroke displaces the previous result.
     mutating func seal(_ id: UInt32, live mode: Bool, stroke: LiveStroke) -> LivePacket.Kind {
-        sealedThrough = max(sealedThrough,id)
+        retire(id)
         guard id >= latest else { return .ready }
         if id > latest {
             latest = id

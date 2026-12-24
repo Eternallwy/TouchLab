@@ -107,6 +107,29 @@ struct TargetFocusTest {
         host.reset()
         print("PASS   换屏撤销在途编辑、控制到期、控件失焦、拒绝无法验证的输入框")
 
+        let editor = StubEditor()
+        let held = TargetFocus(backend:editor)
+        held.allowed = { $0 == 1 }
+        held.onGrant = { grant = $0 }
+        held.onRevoke = { _,_,_ in grant = nil }
+        held.select(epoch:1,bounds:box,activate:false)
+        held.tap(epoch:1,tapID:1,point:click)
+        await wait { grant != nil }
+        let oldFocus = grant!.focusID
+        var results = [Bool]()
+        held.edit(epoch:1,focusID:oldFocus,seq:1,op:value) { results.append($0) }
+        held.revoke()
+        precondition(grant == nil && results == [false])
+        held.tap(epoch:1,tapID:2,point:click)
+        await wait { grant != nil }
+        precondition(grant!.focusID != oldFocus && editor.saved.isEmpty)
+        held.edit(epoch:1,focusID:oldFocus,seq:1,op:value) { results.append($0) }
+        held.edit(epoch:1,focusID:grant!.focusID,seq:1,op:.backspace) { results.append($0) }
+        await wait { results.count == 3 }
+        precondition(results == [false,false,true] && editor.saved == [.backspace])
+        held.reset()
+        print("PASS   同屏停控撤销在途编辑，恢复后仅新点按允许输入")
+
         precondition(!TargetFocus.Edit.newline.valid(multiline:false))
         for item in ["", "\n", "\r", "\t", "\0", "\u{2028}", String(repeating:"a",count:4097)] {
             precondition(!TargetFocus.Edit.insert(item).valid(multiline:false))

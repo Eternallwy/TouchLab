@@ -87,7 +87,8 @@ public final class LiveClientTest {
 
         Peer() throws Exception { this(0); }
         Peer(int localVideoPort) throws Exception { this(localVideoPort,false); }
-        Peer(int localVideoPort,boolean relay443) throws Exception {
+        Peer(int localVideoPort,boolean relay443) throws Exception { this(localVideoPort,relay443,false); }
+        Peer(int localVideoPort,boolean relay443,boolean product) throws Exception {
             InetAddress host = InetAddress.getByAddress(new byte[]{127,0,0,1});
             socket = new DatagramSocket(new InetSocketAddress(host,0));
             socket.setSoTimeout(1800);
@@ -108,6 +109,7 @@ public final class LiveClientTest {
                 if (info.equals(LiveClient.POINTER_DONE) || info.equals(LiveClient.POINTER_CANCELLED)) pointerTerminals.incrementAndGet();
                 states.offer(state==LiveClient.CLOSED ? "closed" : info);
             },localVideoPort,relay443);
+            if (product) client.enableProduct();
             client.connect(invite);
         }
 
@@ -691,6 +693,77 @@ public final class LiveClientTest {
             if (f.ack==p.sent) return f;
         }
         throw new AssertionError("no heartbeat for the latest response");
+    }
+
+    private static void productPause(int phase) throws Exception {
+        try (Peer p = new Peer(32011,true,true)) {
+            Frame hello = p.next(HELLO);
+            check(hello.position==3,"product handshake");
+            p.send(new Frame(READY,3,true,p.clientId,++p.sent,hello.seq,0,p.videoPort));
+            p.expect("Mac 实测");
+            Frame idle = p.next(IDLE);
+            p.send(new Frame(ECHO,0,true,p.clientId,++p.sent,idle.seq,0,0));
+            p.expect("Mac 实测");
+            p.client.target(5,true);
+            long revision = p.client.inputRevision();
+            boolean release = phase==END;
+            Frame pending;
+            if (phase==IDLE) pending = p.next(IDLE);
+            else {
+                p.client.motion(BEGIN,HORIZONTAL,0);
+                p.client.motion(UPDATE,HORIZONTAL,.8f);
+                pending = p.next(ACTIVE);
+                p.send(new Frame(ECHO,pending.axis,true,p.clientId,++p.sent,pending.seq,pending.stroke,pending.position));
+                p.expect(LiveClient.ACTIVE_ACK);
+            }
+            if (release) {
+                p.client.motion(END,HORIZONTAL,.8f);
+                pending = p.next(END);
+                p.client.pointer(1,3,5,true,.5f,.5f,.5f,.5f);
+            }
+            long start = System.nanoTime();
+            Frame probe;
+            do {
+                probe = p.receive();
+                check(probe.type==IDLE || probe.type==phase,"only original stroke before pause");
+            } while (probe.type!=IDLE || !p.client.inputPaused());
+            check(System.nanoTime()-start < 450_000_000L,"fresh IDLE before the control lease expires");
+            check(p.client.inputPaused() && !p.client.canControl(5) && !p.client.acceptsDown(0)
+                    && !p.client.recovering(),"short pause, same target");
+            check(p.client.takeUnknownRelease()==release && !p.client.takeUnknownRelease(),"unknown release warning once");
+            p.send(new Frame(release ? FINISHED : ECHO,pending.axis,true,p.clientId,++p.sent,
+                    pending.seq,pending.stroke,pending.position));
+            Frame retry = p.receive();
+            check(retry.type==IDLE && retry.ack==probe.ack && p.client.inputPaused(),"late reply cannot rearm input");
+            p.send(new Frame(ECHO,0,true,p.clientId,++p.sent,probe.seq,0,0));
+            Frame confirm = latestIdle(p,false);
+            check(p.client.inputPaused() && !p.client.canControl(5) && !p.client.acceptsDown(0)
+                    && p.client.inputRevision()==revision,"first IDLE only advances the acknowledgement");
+            p.client.pointer(1,3,5,true,.4f,.5f,.4f,.5f);
+            p.send(new Frame(ECHO,0,true,p.clientId,++p.sent,retry.seq,0,0));
+            Frame repeat = p.receive();
+            check(repeat.type==IDLE && repeat.ack==confirm.ack && p.client.inputPaused()
+                    && p.states.isEmpty(),"queued earlier IDLE cannot count as confirmation");
+            p.send(new Frame(ECHO,0,true,p.clientId,++p.sent,confirm.seq,0,0));
+            p.expect("Mac 实测");
+            Thread.sleep(5);
+            check(p.client.canControl(5) && !p.client.canControl(6) && p.client.acceptsDown(0)
+                    && !p.client.acceptsDown(500) && p.client.inputRevision()!=revision
+                    && p.recovering.get()==0 && p.terminals.get()==0,"new DOWN only, no HELLO or synthetic success");
+            p.client.motion(END,HORIZONTAL,.8f);
+            p.client.pointer(1,3,5,true,.7f,.5f,.7f,.5f);
+            Frame tap = p.next(POINTER_END);
+            check(tap.pointer.x==70000 && tap.pointer.epoch==5,"queued tap and old UP discarded");
+            p.client.target(0,false);
+            idle = p.next(IDLE);
+            p.send(new Frame(ECHO,0,true,p.clientId,++p.sent,idle.seq,0,0));
+            p.expect("Mac 实测");
+            check(!p.client.canControl(5),"host hold cannot be lifted by UDP");
+            p.client.target(5,true);
+            Thread.sleep(5);
+            check(p.client.canControl(5) && p.client.acceptsDown(0) && !p.client.acceptsDown(100),
+                    "held=false requires a new physical DOWN on the same epoch");
+        }
     }
 
     private static void meshDelay() throws Exception {
@@ -1609,6 +1682,10 @@ public final class LiveClientTest {
         pointerSafety();
         pointerQueue();
         meshVideo();
+        productPause(IDLE);
+        productPause(ACTIVE);
+        productPause(END);
+        System.out.println("PASS   TLP1 空闲、手势中、松手后三种停发均需两轮新心跳，拒绝迟到终点和旧输入，主机停控后须重新放行和落指");
         meshDelay();
         System.out.println("PASS   私网 800–1200 ms 延迟下保留视频、触控能力和空闲连接，过期拖动不恢复");
         heldSwipeTiming();

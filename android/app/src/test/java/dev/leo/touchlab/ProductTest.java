@@ -123,6 +123,91 @@ public final class ProductTest {
         assert state.frameToConfirm() == 5 && state.confirm(request,4,true,true);
     }
 
+    private static void inputPause() {
+        ControlTarget state = new ControlTarget();
+        ControlTarget.Screen a = new ControlTarget.Screen(1,"内建屏",3024,1964,0,0);
+        ControlTarget.Screen b = new ControlTarget.Screen(2,"外接屏",2560,1440,-2560,0);
+        assert state.offer(new ControlTarget.Screen[]{a,b},1,true);
+        int id = state.select(1);
+        assert state.target(id,1,2,true,true);
+        state.rendered(2,1);
+        assert state.frameToConfirm() == 1 && state.confirm(id,2,true,true);
+        state.tapped(2);
+        assert state.grant(2,2,3) && state.allocateEdit(3) == 1;
+        state.pauseInput();
+        assert state.inputPaused() && state.ready() && !state.active();
+        assert state.visible() == 1 && state.epoch() == 2 && state.frameToConfirm() == 0;
+        assert state.focus() == 0 && state.tap() == 0 && state.outstanding() == 0;
+        assert !state.edited(2,3,1,true) && !state.grant(2,2,4);
+        state.tapped(3);
+        assert state.tap() == 0 && !state.resumeInput(2,true,false);
+        assert state.confirm(id,2,true,true) && !state.active(); // Permission update alone is insufficient.
+        assert !state.resumeInput(2,false,true) && !state.resumeInput(3,true,true);
+        assert state.resumeInput(2,true,true) && state.active() && state.swipe();
+        assert !state.grant(2,2,3) && state.allocateEdit(3) == 0;
+        state.tapped(4);
+        assert state.grant(2,4,6) && state.allocateEdit(6) == 1;
+        assert !state.hold(id,1,2,true,true,false);
+        assert !state.hold(id+1,1,2,true,true,true);
+        assert !state.hold(id,2,2,true,true,true);
+        assert !state.hold(id,1,1,true,true,true);
+        assert !state.hold(id,1,2,false,true,true) && state.focus() == 6;
+        assert state.hold(id,1,2,true,false,true);
+        assert state.ready() && state.held() && state.inputPaused() && !state.active();
+        assert state.tap() == 0 && state.focus() == 0 && state.outstanding() == 0;
+        assert !state.hold(id,1,2,true,false,true) && !state.edited(2,6,1,true);
+        assert state.confirm(id,2,true,true) && state.held() && !state.resumeInput(2,true,true);
+        assert !state.hold(id,2,2,true,true,false) && !state.hold(id,1,3,true,true,false);
+        assert state.hold(id,1,2,true,false,false) && !state.held();
+        assert !state.active() && !state.resumeInput(2,true,false);
+        assert !state.resumeInput(2,false,true) && state.resumeInput(2,true,true);
+        assert !state.swipe() && !state.grant(2,4,6);
+        state.pauseInput();
+        assert state.hold(id,1,2,true,true,true) && !state.resumeInput(2,true,true);
+        assert state.surfaceReset() && !state.held() && !state.resumeInput(2,true,true);
+        assert !state.hold(id,1,2,true,true,false);
+        state.rendered(2,2);
+        assert state.frameToConfirm() == 0;
+        state.interrupt();
+        assert state.interrupted() && !state.ready();
+        assert !state.target(id,2,3,true,true) && !state.target(id,1,2,true,true);
+        state.rendered(3,4);
+        assert state.target(id,1,3,true,false);
+        assert !state.hold(id,1,3,true,false,true);
+        state.interrupt(); // Duplicate outage callback must not drop the replacement.
+        assert state.frameToConfirm() == 0 && !state.confirm(id,3,true,false);
+        assert state.finishInterruption() && !state.active();
+        assert state.frameToConfirm() == 4 && state.confirm(id,3,true,false);
+        assert state.active() && !state.swipe();
+        state.interrupt();
+        assert !state.finishInterruption() && !state.ready(); // No replacement, request resume.
+        assert state.target(id,1,4,true,true);
+        state.rendered(4,5);
+        assert state.frameToConfirm() == 5 && state.confirm(id,4,true,true);
+        assert state.hold(id,1,4,true,true,true);
+        state.suspend(); // Manual pause.
+        assert !state.held() && !state.resumeInput(4,true,true) && !state.confirm(id,4,true,true);
+        state.interrupt();
+        assert state.target(id,1,5,true,true);
+        state.rendered(5,6);
+        assert !state.surfaceReset() && state.finishInterruption() && state.frameToConfirm() == 0;
+        state.rendered(5,7);
+        assert state.frameToConfirm() == 7 && state.confirm(id,5,true,true);
+        assert state.hold(id,1,5,true,true,true);
+        int next = state.select(2);
+        assert !state.held() && !state.hold(id,1,5,true,true,false);
+        assert !state.resumeInput(5,true,true) && !state.confirm(id,5,true,true);
+        assert state.target(next,2,6,false,false);
+        state.rendered(6,1);
+        assert state.frameToConfirm() == 1 && state.confirm(next,6,false,false);
+        state.pauseInput();
+        assert state.ready() && !state.hold(next,2,6,true,true,true);
+        assert !state.resumeInput(6,true,true) && !state.active();
+        state.interrupt();
+        assert state.offer(new ControlTarget.Screen[]{a},7,true);
+        assert !state.interrupted() && !state.ready() && !state.target(next,2,8,true,true);
+    }
+
     private static void editor() {
         StringBuilder seen = new StringBuilder();
         ImeCommit.Sink sink = new ImeCommit.Sink() {
@@ -257,9 +342,10 @@ public final class ProductTest {
     public static void main(String[] args) throws Exception {
         target();
         recovery();
+        inputPause();
         editor();
         udp();
         helper();
-        System.out.println("PASS   TLP1 选屏、渲染回执、会话加密、能力锁定、三指代次、组词、同代次视频恢复与未确认输入撤销");
+        System.out.println("PASS   TLP1 选屏、渲染回执、会话加密、能力锁定、三指代次、组词、同屏停控、提前换代与未确认输入撤销");
     }
 }

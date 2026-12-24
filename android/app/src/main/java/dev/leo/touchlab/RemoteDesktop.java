@@ -34,8 +34,8 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     private final FrameLayout chrome;
     private enum Sheet { NONE, SELECT, GESTURES, QUALITY, LEAVE, ASK }
     private Sheet sheet = Sheet.NONE;
-    private boolean closed, manual, interrupted, shaded, timedOut, fallback, lostScreen, tools, speed;
-    private boolean screenChanging;
+    private boolean closed, manual, timedOut, fallback, lostScreen, tools, speed;
+    private boolean screenChanging, unconfirmedEdit;
     private long waitSince, stoppedAt, editAt, tappedAt;
     private final Runnable poll = this::tick;
     private View handle, banner, floating, keyBar, focusBox;
@@ -45,6 +45,8 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     private final int[] rect = new int[4];
     private final Rect hit = new Rect();
     private int frames, confirmed, grants, committed, rejected, visibleImes;
+    private int inputPauses, automaticResumes, earlyTargets;
+    private long inputRevision;
     private long worstIme;
 
     RemoteDesktop(MainActivity host,LivePanel link,TouchSurface touch,LiveVideo video,LiveClient client,
@@ -88,7 +90,8 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
 
     String stats() {
         return "PAD_SESSION frame="+frames+" control="+confirmed+" focus="+grants+" edited="+committed
-                +" rejected="+rejected+" ime="+visibleImes+" imeMaxMs="+worstIme+"\n";
+                +" rejected="+rejected+" ime="+visibleImes+" imeMaxMs="+worstIme
+                +" inputPauses="+inputPauses+" autoResume="+automaticResumes+" earlyTarget="+earlyTargets+"\n";
     }
 
     private static long now() { return SystemClock.elapsedRealtime(); }
@@ -189,7 +192,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         int prior = target.visible();
         if (!target.offer(screens,integer(obj,"epoch"),flag(obj,"live"))) return;
         stopInput();
-        manual = interrupted = timedOut = false;
+        manual = timedOut = false;
         waitSince = 0;
         lostScreen = prior != 0 && target.find(prior) == null;
         if (screens.length == 1 && !lostScreen) select(screens[0].token,false);
@@ -210,6 +213,8 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     }
 
     private void target(JSONObject obj) throws JSONException {
+        // The ordered lane can overtake the UDP worker's recovery callback.
+        if (link.reconnecting() || !host.liveReady()) connectionChanged();
         if (!target.target(integer(obj,"id"),integer(obj,"token"),integer(obj,"epoch"),
                 flag(obj,"live"),flag(obj,"swipe"))) return;
         stopInput();
@@ -240,7 +245,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     }
 
     private void maybeFrame() {
-        if (manual || interrupted || !host.liveReady() || !video.valid(target.epoch())) return;
+        if (manual || target.interrupted() || !host.liveReady() || !video.valid(target.epoch())) return;
         int frame = target.frameToConfirm();
         if (frame > 0) {
             frames++;
@@ -249,11 +254,27 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     }
 
     private void control(JSONObject obj) throws JSONException {
-        if (manual || interrupted || !video.valid(target.epoch())
+        if (manual || target.interrupted() || link.reconnecting() || !host.liveReady() || !video.valid(target.epoch())
                 || (obj.has("token") && integer(obj,"token") != target.desired())) return;
+        int id = integer(obj,"id"), epoch = integer(obj,"epoch");
+        boolean live = flag(obj,"live"), swipe = flag(obj,"swipe");
+        if (obj.has("held")) {
+            boolean held = flag(obj,"held");
+            boolean paused = target.inputPaused();
+            int tap = target.tap(), focus = target.focus(), pending = target.outstanding();
+            if (!obj.has("token") || !target.hold(id,integer(obj,"token"),epoch,live,swipe,held)) return;
+            if (held) {
+                client.target(0,false);
+                if (!paused) freezeInput(tap,focus,pending);
+            } else {
+                client.target(epoch,swipe);
+                connectionChanged();
+            }
+            return;
+        }
         boolean update = target.ready();
         boolean checking = obj.has("checking") && flag(obj,"checking");
-        if (!target.confirm(integer(obj,"id"),integer(obj,"epoch"),flag(obj,"live"),flag(obj,"swipe"))) return;
+        if (!target.confirm(id,epoch,live,swipe) || target.held()) return;
         client.target(target.live() ? target.epoch() : 0,target.swipe());
         if (update) {
             if (checking) notice("请三指横滑一次，等待 Mac 核验结果");
@@ -261,6 +282,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
             return;
         }
         confirmed++;
+        inputRevision = client.inputRevision();
         waitSince = 0;
         timedOut = false;
         tools = !target.live();
@@ -281,15 +303,29 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         editAt = 0;
     }
 
+    private void freezeInput(int tap,int focus,int pending) {
+        unconfirmedEdit |= pending > 0;
+        inputPauses++;
+        touch.interrupt("控制已暂停，请重新落指");
+        if (tap != 0) stream.send("blur","epoch",target.epoch(),"tap",tap,"focus",focus);
+        editAt = 0;
+        hideEditor(false);
+        paint();
+    }
+
     private void resume() {
-        if (closed || target.desired() == 0 || interrupted) return;
+        if (closed || target.desired() == 0 || target.interrupted()) return;
+        boolean automatic = !manual;
         manual = false;
         stopInput();
         target.suspend();
         waitSince = now();
         sheet = Sheet.NONE;
         timedOut = false;
-        stream.send("resume");
+        if (automatic && target.request() > 0 && target.epoch() > 0) {
+            automaticResumes++;
+            stream.send("resume","id",target.request(),"epoch",target.epoch());
+        } else stream.send("resume");
         paint();
     }
 
@@ -317,24 +353,45 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
 
     void connectionChanged() {
         if (closed || target.desired() == 0 || manual) return;
-        boolean outage = link.recovering() || !host.liveReady();
-        if (outage && !interrupted) {
-            interrupted = true;
+        if (link.reconnecting() || !host.liveReady()) {
+            if (target.interrupted()) return;
             stoppedAt = now();
-            shaded = false;
             boolean unknown = target.outstanding() > 0;
             stopInput();
-            target.suspend();
+            target.interrupt();
             sheet = Sheet.NONE;
             paint();
             if (unknown) notice("请在 Mac 画面核对上次输入");
-        } else if (!outage && interrupted) {
-            interrupted = false;
-            resume();
-        } else if (!outage && target.ready() && target.live() && !link.live && !client.canControl(target.epoch())) {
-            // A delayed UDP mode change cannot activate input. The ordered
-            // target/control pair will re-enable only the newly granted scope.
-            blur(true,false);
+            return;
+        }
+        if (target.interrupted()) {
+            if (link.inputPaused()) return;
+            if (target.finishInterruption()) {
+                earlyTargets++;
+                waitSince = now();
+                paint();
+                maybeFrame();
+            } else resume();
+            return;
+        }
+        if (!target.ready() || !target.live() || target.held()) return;
+        int epoch = target.epoch();
+        long revision = client.inputRevision();
+        boolean fresh = link.live && client.canControl(epoch);
+        // Even if a fresh echo overtook the UI poll, a pre-gap IME or
+        // finger must never continue on the renewed input lease.
+        if (!target.inputPaused() && (!fresh || inputRevision != revision)) {
+            int tap = target.tap(), focus = target.focus(), pending = target.outstanding();
+            target.pauseInput();
+            freezeInput(tap,focus,pending);
+        }
+        if (target.inputPaused() && target.resumeInput(epoch,video.valid(epoch),fresh)) {
+            inputRevision = revision;
+            paint();
+        }
+        if (target.active() && (client.takeUnknownRelease() || unconfirmedEdit)) {
+            unconfirmedEdit = false;
+            notice("上次操作结果未确认，请先核对，勿重复操作");
         }
     }
 
@@ -342,9 +399,8 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         if (closed) return;
         connectionChanged();
         long time = now();
-        if (interrupted) {
+        if (target.interrupted()) {
             if (time-stoppedAt >= 10_000) { host.endLive("网络中断已超过 10 秒，连接已结束。"); return; }
-            if (!shaded && time-stoppedAt >= 1500) { shaded = true; paint(); }
         } else if (waitSince > 0 && time-waitSince >= (target.count() > 0 ? 3000 : 10000)) {
             waitSince = 0;
             if (target.count() == 0) { host.endLive("等待共享授权超时，请重新扫码。"); return; }
@@ -362,8 +418,9 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     }
 
     boolean touchAllowed() {
-        return !closed && !interrupted && !manual && sheet == Sheet.NONE && host.liveReady()
-                && target.active() && video.valid(target.epoch()) && client.canControl(target.epoch());
+        return !closed && !manual && sheet == Sheet.NONE && host.liveReady() && link.live
+                && target.active() && video.valid(target.epoch()) && client.canControl(target.epoch())
+                && client.inputRevision() == inputRevision;
     }
 
     private boolean overlaps(View element,MotionEvent event) {
@@ -568,13 +625,8 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         banner = handle = floating = null;
         if (sheet == Sheet.LEAVE) { leave(); return; }
         if (editor != null) return;
-        if (interrupted) {
-            if (shaded) pending("正在重新连接…","网络波动，请稍候。",0x82070b11);
-            else {
-                LinearLayout row = banner();
-                ui.place(row,ui.ring(0xffc4cbd3),22,22,0);
-                row.addView(ui.label("　网络波动，正在恢复…",15,INK,false));
-            }
+        if (target.interrupted()) {
+            pending("正在重新连接…","网络波动，请稍候。",BG);
             return;
         }
         if (manual) {
@@ -609,7 +661,11 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
                 return;
             default: break;
         }
-        if (!target.live()) {
+        if (target.inputPaused()) {
+            TextView label = ui.label("控制已暂停，恢复后请重新落指",15,INK,false);
+            ui.leading(label,R.drawable.ic_pause,21,AMBER);
+            banner().addView(label);
+        } else if (!target.live()) {
             LinearLayout row = banner();
             TextView label = ui.label("仅查看　·　"+name(),15,INK,false);
             ui.leading(label,R.drawable.ic_eye,20,ACCENT);
@@ -718,7 +774,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
             if (row != banner || closed) return;
             chrome.removeView(row);
             banner = null;
-            if (manual || interrupted || !target.live()) paint();
+            if (manual || target.interrupted() || target.inputPaused() || !target.live()) paint();
         },2600);
     }
 
@@ -747,7 +803,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     }
 
     private void leave() {
-        LinearLayout box = modal(440,target.visible() == 0 ? BG : 0xa6070b11);
+        LinearLayout box = modal(440,target.ready() || manual ? 0xa6070b11 : BG);
         ui.place(box,ui.label("断开与 Mac 的连接？",21,INK,true),AUTO,AUTO,12);
         ui.place(box,ui.label("再次连接时，需要在 Mac 上重新确认。",15,MUTED,false),AUTO,AUTO,12);
         LinearLayout row = ui.stack(true);

@@ -2,6 +2,7 @@
 import json
 import math
 from bisect import bisect_left
+from collections import Counter
 from pathlib import Path
 import re
 from statistics import median
@@ -457,8 +458,8 @@ def _gestures(counts):
 def summarize(folder: Path) -> str:
     """Summarize only observed measurements, even after a cancelled run."""
     log = _lines(folder / "phases.log")
-    phases = {line.split()[-1] for line in log
-              if re.fullmatch(r"[0-9]+(?:\.[0-9]+)? TL_PHASE [a-z-]+", line)}
+    phases = Counter(line.split()[-1] for line in log
+                     if re.fullmatch(rf"{_STAMP} TL_PHASE [a-z-]+", line))
     lines = ["Mac 本轮曾开启实测。" if "live-on" in phases else "未记录到 Mac 开启实测。"]
     if "enrollment-issued" in phases and "requested" not in phases:
         # Preflight and HTTP protocol switching alone do not prove enrollment.
@@ -484,8 +485,12 @@ def summarize(folder: Path) -> str:
         for phase, label in (("session-target", "目标画面"), ("session-rendered", "渲染回执"),
                              ("session-ready", "操作状态确认"), ("session-swipe-ok", "三指验证通过"),
                              ("session-swipe-disabled", "三指验证未通过")):
-            count = sum(1 for line in log if re.fullmatch(r"[0-9]+(?:\.[0-9]+)? TL_PHASE " + phase, line))
-            lines.append(f"Mac 记录到{label} {count} 次。")
+            lines.append(f"Mac 记录到{label} {phases[phase]} 次。")
+        lines.append(f"Mac 记录到启动采集 {phases['capture-started']} 次，"
+                     f"暂停视频 {phases['video-paused']} 次，拒绝编辑 {phases['session-rejected']} 次。")
+    if "session-control-held" in phases or "session-control-restored" in phases:
+        lines.append(f"Mac 记录到暂停输入 {phases['session-control-held']} 次，"
+                     f"沿用原画面恢复控制 {phases['session-control-restored']} 次。")
     if "first-frame-ack" not in phases:
         lines.append("缺少本轮首帧确认。")
     for event, description in (
@@ -512,12 +517,16 @@ def summarize(folder: Path) -> str:
             lines.append(f"{source} 握手时，STUN 配置{configured}，公网 IPv4 候选{candidate}。")
     session_rows = (row for sample in reversed(samples) for row in sample[2].splitlines())
     for row in session_rows:
-        hit = re.fullmatch(r"PAD_SESSION frame=(\d{1,12}) control=(\d{1,12}) focus=(\d{1,12}) "
-                           r"edited=(\d{1,12}) rejected=(\d{1,12}) ime=(\d{1,12}) imeMaxMs=(\d{1,12})", row)
+        hit = re.fullmatch(rf"PAD_SESSION frame={_BYTES} control={_BYTES} focus={_BYTES} "
+                           rf"edited={_BYTES} rejected={_BYTES} ime={_BYTES} imeMaxMs={_BYTES}"
+                           rf"(?: inputPauses={_BYTES} autoResume={_BYTES} earlyTarget={_BYTES})?", row)
         if hit:
-            frames, controls, grants, edits, rejected, ime, latency = hit.groups()
-            lines.append(f"Pad 确认新屏首帧 {frames} 次，完成放行 {controls} 次，编辑焦点 {grants} 次，"
+            frames, controls, grants, edits, rejected, ime, latency, holds, resumes, early = hit.groups()
+            lines.append(f"Pad 确认目标首帧 {frames} 次，完成放行 {controls} 次，编辑焦点 {grants} 次，"
                          f"输入法显示 {ime} 次，最慢 {latency} ms，编辑确认 {edits} 次，拒绝 {rejected} 次。")
+            if holds is not None:
+                lines.append(f"Pad 暂停输入 {holds} 次，自动请求新画面 {resumes} 次，"
+                             f"提前收到新画面通知并跳过恢复请求 {early} 次。")
             break
     for source, rows, prefix in (
         ("Mac", reversed(log), r"[0-9]+(?:\.[0-9]+)? TL_PHASE mac-route"),

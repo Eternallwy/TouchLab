@@ -2,6 +2,47 @@ import CryptoKit
 import Darwin
 import Foundation
 
+// Drop control datagrams for the 762 ms gap seen in the field. Simulate an
+// unchanged, confirmed display. Only the real lease can admit the first tap.
+private struct ControlGap {
+    var lease = ProductControlLease()
+    var sent: [UInt64:TimeInterval] = [:]
+    var silentUntil: TimeInterval?
+    var restored = false
+    var tapped = false
+
+    mutating func answer(_ packet: LivePacket) -> LivePacket? {
+        let now = ProcessInfo.processInfo.systemUptime
+        let kind: LivePacket.Kind
+        if packet.kind == .hello {
+            precondition(sent.isEmpty && packet.position == 3, "unexpected renegotiation")
+            kind = .ready
+        } else {
+            guard packet.kind != .bye, let receipt = sent[packet.ack] else { return nil }
+            if let end = silentUntil {
+                _ = lease.holdIfNeeded(at:now,videoFresh:true)
+                if now < end { return nil }
+            }
+            let idle = packet.kind == .idle
+            let result = lease.accept(at:now,sentAt:receipt,idle:idle,sameDisplay:true)
+            if idle {
+                if silentUntil == nil { silentUntil = now + 0.762 }
+                if result == .restored { restored = true }
+                kind = .echo
+            } else {
+                precondition(packet.kind == .pointerEnd && packet.pointer?.epoch == 19)
+                precondition(restored && result == .fresh, "Pad resumed before the host")
+                tapped = true
+                kind = .finished
+            }
+        }
+        let seq = UInt64(sent.count + 1)
+        sent[seq] = now
+        return LivePacket(kind:kind,axis:kind.isReady ? 3 : 0,live:true,client:packet.client,
+                          seq:seq,ack:packet.seq,stroke:packet.stroke,position:kind.isReady ? 32012 : packet.position)
+    }
+}
+
 // Real Swift listener and Java wire formats. No real display or injection.
 @main @MainActor
 struct ProductLoop {
@@ -14,17 +55,37 @@ struct ProductLoop {
         var lan: ProductLAN!
         var edited = false
         var directed = false
+        var gate = ProductGate()
+        var ignoredDuplicate = false
+        var gap = ControlGap()
         udp = try LiveSocket(host) {
-            udp.read { _,data in
-                if let packet = LivePacket.fromClient(data,key:secret) {
-                    directed = packet.kind == .active && packet.swipeEpoch == 18 && packet.client == 11
+            udp.read { peer,data in
+                guard let packet = LivePacket.fromClient(data,key:secret) else { return }
+                if packet.client == 11 {
+                    directed = packet.kind == .active && packet.swipeEpoch == 18
+                } else if let reply = gap.answer(packet), let bytes = try? reply.encrypted(secret) {
+                    udp.write(bytes,to:peer)
                 }
             }
         }
         lan = try ProductLAN(local:udp.local,peer:host,accept:{ data in
             guard let msg = cipher.open(data) else { return false }
             if msg.t == "hi" {
+                guard gate.select(1,token:1) else { return false }
+                gate.target(18)
                 return lan.send(cipher.seal("target",["epoch":18,"id":1,"token":1])!)
+            }
+            if msg.t == "resume" {
+                guard edited, msg.id == 1, msg.epoch == 18 else { return false }
+                if gate.acceptsResume(id:msg.id,epoch:msg.epoch) {
+                    guard msg.n == 3 else { return false }
+                    gate.target(19)
+                    return lan.send(cipher.seal("target",["epoch":19,"id":1,"token":1])!)
+                }
+                guard msg.n == 4, gate.epoch == 19 else { return false }
+                ignoredDuplicate = true
+                // Ping lets the probe see ordered progress without issuing another target.
+                return lan.send(cipher.seal("ping")!)
             }
             guard msg.t == "edit", msg.seq == 1, msg.epoch == 18,
                   msg.text == "北京🇨🇳", msg.op == "insert" else { return false }
@@ -46,9 +107,12 @@ struct ProductLoop {
             if !java.isRunning { break }
         }
         if java.isRunning { java.terminate(); throw LabFailure("TLP1 timeout") }
-        guard java.terminationStatus == 0, edited, directed else { throw LabFailure("TLP1 mismatch") }
+        guard java.terminationStatus == 0, edited, directed, ignoredDuplicate, gap.tapped else {
+            throw LabFailure("TLP1 mismatch")
+        }
         lan.stop()
         udp.stop()
-        print("TLP1 Swift ↔ Java · LAN 有序流、中文与 emoji、独立三指 UDP 通过")
+        print("TLP1 Swift ↔ Java · LAN 有序流、中文与 emoji、独立三指 UDP、忽略过期恢复请求通过")
+        print("TLP1 Swift ↔ Java · 762 ms 控制丢包后同代恢复、首个新点按通过")
     }
 }

@@ -450,6 +450,7 @@ final class LiveReceiver: ObservableObject {
         // mode/display boundary. Terminals always supply their own position.
         guard let p = swipePacer.tick(at:t), stage == .connected, stroke.current != 0,
               let session, session.direct, session.live, session.tabletRunning,
+              !productMode || product?.canInput(video.epoch) == true,
               !session.tabletVertical else { video.displayUpdate(stale:true); return }
         guard session.tablet(.update,p,vertical:false) else { cancelGesture(); return }
         video.displayUpdate(stale:false)
@@ -461,6 +462,7 @@ final class LiveReceiver: ObservableObject {
         if pointerMeter.reading != nil { pointerMeter.reading = nil }
     }
     func cancelGesture() {
+        swipePacer = TabletDisplayPacer()
         cancelPointer()
         stroke.cancel(sink)
         if session?.tabletRunning == true { session?.stop() }
@@ -625,18 +627,36 @@ final class LiveReceiver: ObservableObject {
               outbound - p.ack < UInt64(sent.count) else { return }
         let receipt = sent[Int(p.ack % UInt64(sent.count))]
         let ack = p.checkAck(age:t-receipt,mesh:mesh != nil)
-        guard ack != .expired else { return }
+        guard ack != .expired else {
+            // The first sample of a new stroke can itself arrive late.
+            // Remember its id without extending either lease.
+            if productMode && p.stroke > order.latest { order.retire(p.stroke) }
+            return
+        }
         guard p.kind == .idle || p.stroke != 0 else { return }
         inbound = p.seq
         heard = t
-        video.control(t,acknowledgedAt:receipt)
         // Delayed idle must never drive, terminate or prolong a gesture.
-        if ack == .heartbeat { reply(.echo,p); return }
+        if ack == .heartbeat {
+            video.control(t,acknowledgedAt:productMode ? nil : receipt)
+            reply(.echo,p)
+            return
+        }
         if productMode {
             guard let product else { return }
-            product.freshControl(t)
+            guard product.freshControl(t,sentAt:receipt,packet:p) else {
+                // A probe needs an echo to acknowledge after a hold. An
+                // interrupted action must never become a new touch on retry.
+                if p.stroke == 0 { reply(.echo,p) }
+                else {
+                    order.retire(p.stroke)
+                    reply(.aborted,p)
+                }
+                return
+            }
             if p.stroke > 0 && !product.allows(p) { reply(.aborted,p); return }
         } else if p.swipeEpoch != nil { return }
+        video.control(t,acknowledgedAt:receipt)
         // All gestures on this pairing share one monotonically increasing
         // stroke number. A delayed packet cannot reclaim the other recognizer.
         if p.stroke > 0 {
