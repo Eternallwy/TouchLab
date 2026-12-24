@@ -35,6 +35,6 @@ Add regression tests for changed behavior. No coverage percentage is enforced. R
 
 ## Commits and Pull Requests
 
-Use a short imperative subject, following the “Add TouchLab…” commit. For example, `Fix duplicate swipe recovery`.
+Use imperative subjects like `Fix duplicate swipe recovery`. Push a baseline before fixes. Commit each tested change and run `bash tools/git/push-verified.sh` to push and verify it on `origin`.
 
-In each PR, describe the behavior change, link relevant issues, list checks run, and include redacted screenshots for UI changes. Keep pairing codes, signing keys, session logs, and relay configuration local.
+PRs should describe behavior, link issues, list checks, and show redacted UI changes. Keep pairing codes, keys, logs, and relay configuration local.
