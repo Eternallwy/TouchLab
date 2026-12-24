@@ -54,7 +54,7 @@ final class SessionStream implements AutoCloseable {
     void start() {
         if (mesh != null) sender.start();
         else new Thread(this::lan,"TouchLab-Session-LAN").start();
-        send("hi");
+        send("hi","manualKeyboard",true);
         ui.postDelayed(timeout,1000);
     }
 

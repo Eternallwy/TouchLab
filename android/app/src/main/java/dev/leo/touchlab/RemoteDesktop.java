@@ -44,11 +44,13 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     private final Runnable poll = this::tick;
     private View handle, banner, floating, keyBar;
     private RemoteEditor editor;
-    private boolean multiline, imeSeen, reopening;
+    private TextView editStatus;
+    private boolean multiline, imeSeen, imeVisible, manualOpening;
     private int imeBottom, pan;
     private final int[] rect = new int[4];
     private final Rect hit = new Rect();
     private int frames, confirmed, grants, committed, rejected, visibleImes;
+    private int keyboardRequests, manualIme;
     private int inputPauses, automaticResumes, earlyTargets, quietResumes;
     private long inputRevision;
     private long worstIme;
@@ -72,8 +74,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         if (Build.VERSION.SDK_INT >= 30) {
             setOnApplyWindowInsetsListener((v,insets) -> {
                 // Floating keyboards can be visible without a bottom inset.
-                if (editor != null && insets.isVisible(WindowInsets.Type.ime())) editor.cancelShowRetry();
-                updateInsets(insets.getInsets(WindowInsets.Type.ime()).bottom);
+                updateInsets(insets.getInsets(WindowInsets.Type.ime()).bottom,insets.isVisible(WindowInsets.Type.ime()));
                 return insets;
             });
         } else {
@@ -82,7 +83,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
                 Rect frame = new Rect();
                 getWindowVisibleDisplayFrame(frame);
                 int bottom = getRootView().getHeight() - frame.bottom;
-                updateInsets(bottom > ui.dp(100) ? bottom : 0);
+                updateInsets(bottom > ui.dp(100) ? bottom : 0,bottom > ui.dp(100));
             });
         }
     }
@@ -98,7 +99,8 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         return "PAD_SESSION frame="+frames+" control="+confirmed+" focus="+grants+" edited="+committed
                 +" rejected="+rejected+" ime="+visibleImes+" imeMaxMs="+worstIme
                 +" inputPauses="+inputPauses+" autoResume="+automaticResumes+" earlyTarget="+earlyTargets
-                +" quietResumes="+quietResumes+"\n";
+                +" quietResumes="+quietResumes+"\n"
+                +"PAD_KEYBOARD keyboardRequests="+keyboardRequests+" manualIme="+manualIme+"\n";
     }
 
     private static long now() { return SystemClock.elapsedRealtime(); }
@@ -150,6 +152,12 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
                     } else {
                         committed++;
                         editAt = target.outstanding() == 0 ? 0 : now();
+                        if (editAt == 0 && editStatus != null) editStatus.setText("输入到 Mac");
+                        if (editAt == 0 && editor == null && target.manualKeyboard()) {
+                            boolean reopen = target.keyboardAfterEdits();
+                            blur(false);
+                            if (reopen) keyboard();
+                        }
                     }
                 }
                 break;
@@ -271,13 +279,15 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         boolean update = target.ready();
         boolean revoked = target.swipe() && !swipe;
         boolean keyboard = Boolean.TRUE.equals(obj.opt("keyboard"));
+        boolean manualInput = keyboard && Boolean.TRUE.equals(obj.opt("manualKeyboard"));
+        boolean modeChanged = manualInput != target.manualKeyboard();
         boolean keyboardChanged = keyboard != target.keyboardSupported();
-        if (!target.confirm(id,epoch,live,swipe,keyboard) || target.held()) return;
+        if (!target.confirm(id,epoch,live,swipe,keyboard,manualInput) || target.held()) return;
         client.target(target.live() ? target.epoch() : 0,target.swipe());
         if (update) {
             if (revoked && link.motion.engine.active() && link.motion.engine.peak >= GestureEngine.SWIPE_FINGERS)
                 touch.interrupt("三指切换已暂停");
-            if (!keyboard && target.keyboard() > 0) blur(false);
+            if ((modeChanged && target.hasSource()) || (!keyboard && target.keyboard() > 0)) blur(false);
             else if (sheet == Sheet.GESTURES || (tools && keyboardChanged)) paint();
             return;
         }
@@ -404,8 +414,9 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
             editorInterrupted = gestureInterrupted = false;
             notice(UNCERTAIN);
         } else if (target.active() && (editorInterrupted || gestureInterrupted)) {
-            notice(editorInterrupted ? "控制已恢复，请重新点按 Mac 输入框"
-                    : "控制已恢复，请先抬起所有手指，再重新滑动");
+            if (editorInterrupted) notice(target.manualKeyboard() ? "控制已恢复，请重新打开键盘"
+                    : "控制已恢复，请重新点按 Mac 输入框");
+            else notice("控制已恢复，请先抬起所有手指，再重新滑动");
             editorInterrupted = gestureInterrupted = false;
         }
     }
@@ -437,7 +448,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         if (!target.focusExpired(time-requestedAt)) return false;
         boolean requested = target.keyboard() != 0;
         blur(false);
-        if (requested) notice("确认超时，请重新点按 Mac 输入框");
+        if (requested) notice("输入位置确认超时，请检查当前屏幕后重新打开键盘");
         return true;
     }
 
@@ -450,9 +461,13 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
         // This overlay sees DOWN before the video surface, including taps on
         // local tools and screen edges. Don't rebuild tools under that finger.
-        if (event.getActionMasked() == MotionEvent.ACTION_DOWN && target.keyboard() != 0 && target.focus() == 0) {
-            sendBlur(0,target.keyboard(),0);
-            target.blur();
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN && target.keyboard() != 0
+                && (target.focus() == 0 || target.keyboardAfterEdits())) {
+            if (target.keyboardAfterEdits()) target.cancelKeyboardWait();
+            else {
+                sendBlur(0,target.keyboard(),0);
+                target.blur();
+            }
             boolean consumed = super.dispatchTouchEvent(event);
             if (banner != null && banner.getTag() == target) {
                 chrome.removeView(banner);
@@ -513,21 +528,42 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     void tapped(int stroke) {
         if (!touchAllowed()) return;
         target.tapped(stroke);
-        requestedAt = now();
+        if (!target.manualKeyboard()) requestedAt = now();
     }
 
     private void keyboard() {
-        if (!touchAllowed()) return;
-        if (target.focus() != 0) { showEditor(); return; }
+        if (!touchAllowed()) {
+            connectionChanged();
+            if (target.inputPaused() && pauseHint.reveal(now(),true)) paint();
+            return;
+        }
+        if (target.focus() != 0) {
+            if (!target.manualKeyboard()) {
+                requestedAt = now();
+                showEditor(true);
+                return;
+            }
+            if (target.waitForEdits()) {
+                notice("正在确认上次输入…");
+                banner.setTag(target);
+                return;
+            }
+            blur(false);
+        }
         if (!target.canRequestKeyboard()) return;
         int seq = target.requestKeyboard();
         if (seq == 0) {
-            notice("正在确认刚才的点按，请稍后再试");
+            notice("正在确认刚才的点按…");
             return;
         }
         requestedAt = now();
-        if (stream.send("keyboard","id",target.request(),"token",target.visible(),"epoch",target.epoch(),"seq",seq)) {
-            notice("正在确认 Mac 输入焦点…");
+        boolean sent = target.manualKeyboard()
+                ? stream.send("keyboard","id",target.request(),"token",target.visible(),"epoch",target.epoch(),
+                        "seq",seq,"tap",target.lastScreenTap())
+                : stream.send("keyboard","id",target.request(),"token",target.visible(),"epoch",target.epoch(),"seq",seq);
+        if (sent) {
+            keyboardRequests++;
+            notice("正在确认 Mac 输入位置…");
             banner.setTag(target);
         } else target.blur();
     }
@@ -548,7 +584,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
                 readEditor(obj);
                 if (!target.grant(epoch,tap,seq,focus)) return;
                 grants++;
-                showEditor();
+                showEditor(manualReply);
                 return;
             }
             ControlTarget.Revocation result = target.revoked(epoch,tap,seq,focus);
@@ -562,8 +598,9 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
                 rejected++;
                 notice(UNCERTAIN);
             } else if (result == ControlTarget.Revocation.DENIED) {
-                notice("请点按当前 Mac 屏幕上的可编辑输入框");
-            } else if (typing) notice("输入已取消，请重新点按输入框");
+                notice("请点按当前屏幕的输入位置，再打开键盘");
+            } else if (typing) notice(target.manualKeyboard() ? "输入已取消，请确认输入位置后重新打开键盘"
+                    : "输入已取消，请重新点按输入框");
         } catch (JSONException malformed) {
             if (!manualReply) throw malformed;
             // No new focus was installed. The bounded request will expire.
@@ -611,15 +648,18 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
             notice("输入待确认，请核对后再试");
             return;
         }
-        if (target.outstanding() == 1) editAt = now();
+        if (target.outstanding() == 1) {
+            editAt = now();
+            editStatus.setText("发送中…");
+        }
         if (text == null) stream.send("edit","epoch",epoch,"focus",focus,"seq",seq,"op",operation);
         else stream.send("edit","epoch",epoch,"focus",focus,"seq",seq,"op",operation,"text",text);
     }
 
-    private void showEditor() {
+    private void showEditor(boolean fromKeyboard) {
         if (editor != null || target.focus() == 0 || !touchAllowed()) return;
         int epoch = target.epoch(), focus = target.focus();
-        reopening = tools || target.keyboard() != 0;
+        manualOpening = fromKeyboard;
         tools = false;
         imeSeen = false;
         editor = new RemoteEditor(host,multiline,new ImeCommit.Sink() {
@@ -634,9 +674,10 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         LinearLayout bar = ui.stack(true);
         bar.setPadding(ui.dp(16),0,ui.dp(12),0);
         bar.setBackgroundColor(0xff171b21);
-        TextView label = ui.label("输入到 Mac",14,ACCENT,false);
-        ui.leading(label,R.drawable.ic_keyboard,20,ACCENT);
-        bar.addView(label);
+        editStatus = ui.label("输入到 Mac",14,ACCENT,false);
+        editStatus.setMinWidth(ui.dp(110));
+        ui.leading(editStatus,R.drawable.ic_keyboard,20,ACCENT);
+        bar.addView(editStatus);
         editor.setPadding(ui.dp(20),0,0,0);
         ui.fill(bar,editor);
         bar.addView(ui.action("收起",R.drawable.ic_down,INK,this::dismissEditor));
@@ -657,6 +698,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
             old.revoke();
             removeView(keyBar);
             keyBar = null;
+            editStatus = null;
             imeSeen = false;
         }
         if (!holdPan) restorePan();
@@ -670,23 +712,29 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     }
 
     private void dismissEditor() {
-        hideEditor(false);
+        if (editor == null) return;
         tools = true;
+        if (target.manualKeyboard() && target.outstanding() == 0) {
+            blur(false);
+            return;
+        }
+        hideEditor(false);
         paint();
     }
 
-    private void updateInsets(int bottom) {
+    private void updateInsets(int bottom,boolean visible) {
         imeBottom = bottom;
+        imeVisible = visible;
         if (editor == null) return;
-        if (bottom > 0 && !imeSeen) {
+        if (visible && !imeSeen) {
             editor.cancelShowRetry();
             imeSeen = true;
-            if (!reopening) {
-                visibleImes++;
-                worstIme = Math.max(worstIme,now()-requestedAt);
-            }
-        } else if (bottom == 0 && imeSeen) {
-            post(() -> { if (editor != null && imeSeen && imeBottom == 0) dismissEditor(); });
+            visibleImes++;
+            if (manualOpening) manualIme++;
+            worstIme = Math.max(worstIme,now()-requestedAt);
+        } else if (!visible && imeSeen) {
+            RemoteEditor current = editor;
+            post(() -> { if (editor == current && !imeVisible) dismissEditor(); });
         }
         positionEditor();
     }
@@ -770,7 +818,8 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
             default: break;
         }
         if (target.inputPaused() && pauseHint.visible()) {
-            String message = unconfirmedAction ? UNCERTAIN : editorInterrupted ? "控制已暂停，恢复后请重新点按输入框"
+            String onResume = target.manualKeyboard() ? "控制已暂停，恢复后请重新打开键盘" : "控制已暂停，恢复后请重新点按输入框";
+            String message = unconfirmedAction ? UNCERTAIN : editorInterrupted ? onResume
                     : gestureInterrupted ? "控制已暂停，恢复后请重新落指" : "控制已暂停，正在等待网络恢复";
             TextView label = ui.label(message,15,INK,false);
             ui.leading(label,R.drawable.ic_pause,21,AMBER);
@@ -980,7 +1029,9 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         ui.detail(box,R.drawable.ic_mac,"切换显示器",target.count()>1
                 ? "点右侧把手，再点工具条中的屏幕名称，选择另一块已共享的屏幕。"
                 : "当前仅共享一屏。可在 Mac「触界」的「管理屏幕」中选择更多屏幕。");
-        ui.detail(box,R.drawable.ic_cursor,"单指轻点","点按目标。点中支持的普通输入框可调出键盘。");
+        ui.detail(box,R.drawable.ic_cursor,"单指轻点",target.manualKeyboard()
+                ? "点按定位。输入时展开右侧工具条，点「键盘」。"
+                : "点按目标。点中支持的普通输入框可调出键盘。");
         ui.detail(box,R.drawable.ic_touch,"长按拖动","按住后移动，抬起手指即可松开。");
         ui.detail(box,R.drawable.ic_touch,"双指滑动","上下滚动页面，双指捏合可缩放内容。");
         ui.detail(box,R.drawable.ic_mac,"三指竖滑",target.swipe()
@@ -990,10 +1041,24 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         ui.place(box,ui.label("从画面中间起手，避免触发系统边缘手势。",14,MUTED,false),AUTO,AUTO,16);
     }
 
+    private void showRoute(TextView label,MeshSession mesh) {
+        String latest = mesh.stats().receivedRoute();
+        if (!latest.contentEquals(label.getText())) label.setText(latest);
+        label.postDelayed(() -> {
+            if (!closed && label.isAttachedToWindow() && link.mesh() == mesh) showRoute(label,mesh);
+        },1000);
+    }
+
     private void quality(boolean selected) {
         LinearLayout box = modal(500,0x98070b11);
         ui.header(box,"画质偏好",this::back);
         ui.place(box,ui.label("本次连接生效",14,MUTED,false),AUTO,AUTO,4);
+        MeshSession mesh = link.mesh();
+        if (mesh != null) {
+            TextView route = ui.label("",14,MUTED,false);
+            ui.place(box,route,AUTO,AUTO,4);
+            showRoute(route,mesh);
+        }
         for (int i=0; i<2; i++) {
             boolean fast = i==1;
             ui.line(box);

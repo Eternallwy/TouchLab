@@ -186,12 +186,27 @@ struct MeshDatagrams {
     private var acceptsRoute = false
     private var acceptsP2P = false
     private var discoSent: UInt64 = 0, discoReceived: UInt64 = 0
+    private(set) var selection = "待确认"
     var selectedDirect: Bool { enabled && route[4] > route[5] }
     var canStart: Bool { !enabled || fast != nil }
-    var status: String { enabled ? "\n累计中继收包  UDP \(udp) B  TCP \(tcp) B" : "" }
+    var status: String { enabled ? "\n本端视频选路 · \(selection)　累计中继收包  UDP \(udp) B  TCP \(tcp) B" : "" }
     var report: String { "TL_PHASE mac-udp \(udp) \(tcp) \(fast == true ? 1 : 0)" }
 
     init(enabled: Bool) { self.enabled = enabled }
+
+    // ROUTE drives the sender in normal sessions too. Only the lab needs
+    // the additional endpoint discovery sample or stdout diagnostics.
+    func helperEnvironment(reporting: Bool) -> [String:String] {
+        guard enabled else { return [:] }
+        var flags = ["TOUCHLAB_ROUTE_STATS":"1"]
+        if reporting { flags["TOUCHLAB_P2P_STATS"] = "1" }
+        return flags
+    }
+
+    func relayCeiling(reporting: Bool, configuredPace: Int?) -> Int? {
+        guard enabled && !selectedDirect else { return nil }
+        return reporting ? configuredPace : 7_600_000
+    }
 
     mutating func begin(_ line: String) -> Bool {
         guard enabled, fast == nil, line == "UDP 0" || line == "UDP 1" else { return false }
@@ -219,8 +234,8 @@ struct MeshDatagrams {
         return true
     }
 
-    // Optional local diagnostics after a complete traffic sample. A direct
-    // pong cannot authorize the sender or stand in for received bytes.
+    // touchmesh starts on the relay and alternates upgrade/fallback. Each
+    // upgrade requires a successful video-sized direct challenge.
     mutating func routeReport(_ fields: [String]) -> String? {
         guard acceptsRoute, fields.count == 7, fields[0] == "ROUTE" else { return nil }
         var next = [UInt64]()
@@ -229,8 +244,10 @@ struct MeshDatagrams {
                   String(value) == field, value >= prior else { return nil }
             next.append(value)
         }
+        guard next[4] <= next[1], next[5] <= next[4], next[4] - next[5] <= 1 else { return nil }
         acceptsRoute = false
         route = next
+        selection = selectedDirect ? "P2P 直连" : (fast == true ? "UDP 中继" : "备用私网通道")
         acceptsP2P = true
         return "TL_PHASE mac-route " + route.map(String.init).joined(separator:" ")
     }
@@ -419,10 +436,16 @@ final class LiveMesh {
               (1_000_000...30_000_000).contains(value) else { return nil }
         return value
     }()
-    var relayCeiling: Int? { udp && !datagrams.selectedDirect ? (reporting ? configuredPace : 7_600_000) : nil }
+    var relayCeiling: Int? { datagrams.relayCeiling(reporting:reporting,configuredPace:configuredPace) }
     var udp: Bool { datagrams.enabled }
     var fast: Bool { datagrams.fast == true }
     private let update: (Event) -> Void
+
+    var pathSummary: String {
+        let incoming = traffic.route == "直连" ? "P2P 直连" : traffic.route
+        guard udp else { return "最近收包 · \(incoming)" }
+        return "画面发送 · \(datagrams.selection)　最近收包 · \(incoming)"
+    }
 
     var status: String {
         "私网 · \(routePolicy)\n\(traffic.status)\(datagrams.status)"
@@ -470,11 +493,8 @@ final class LiveMesh {
         reporting = !ports.isEmpty
         process.environment = ["HOME":NSHomeDirectory(),"TMPDIR":NSTemporaryDirectory(),"PATH":"/usr/bin:/bin"]
             .merging(ports) { _,new in new }
+            .merging(datagrams.helperEnvironment(reporting:reporting)) { _,new in new }
         if product { process.environment?["TOUCHLAB_SESSION"] = "1" }
-        if reporting && udp {
-            process.environment?["TOUCHLAB_ROUTE_STATS"] = "1"
-            process.environment?["TOUCHLAB_P2P_STATS"] = "1"
-        }
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
@@ -542,13 +562,18 @@ final class LiveMesh {
             return true
         }
         if fields.first == "ROUTE" || fields.first == "P2P" {
-            guard ready, reporting,
-                  let sample = fields.first == "P2P" ? datagrams.p2pReport(fields) : datagrams.routeReport(fields)
+            let discovery = fields.first == "P2P"
+            let previous = datagrams.selection
+            guard ready, !discovery || reporting,
+                  let sample = discovery ? datagrams.p2pReport(fields) : datagrams.routeReport(fields)
             else { return false }
             #if !DEVICE_TEST
-            print(sample)
-            fflush(stdout)
+            if reporting {
+                print(sample)
+                fflush(stdout)
+            }
             #endif
+            if !stopped && previous != datagrams.selection { update(.stats) }
             return true
         }
         if fields.first == "STATS" {

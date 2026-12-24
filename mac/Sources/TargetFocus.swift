@@ -24,6 +24,23 @@ enum TargetEditorRules {
         case selection, multilineSelection, application
     }
 
+    // An explicit keyboard request authorizes typing into the active window.
+    // Accessibility metadata vetoes unsafe targets. It is not the keyboard.
+    static func permitsKeyboard(subrole: String?, protected: Bool, readOnly: Bool,
+                                editable: Bool?, enabled: Bool?, writableArea: Bool) -> Bool {
+        guard subrole != kAXSecureTextFieldSubrole, !protected, !readOnly,
+              editable != false else { return false }
+        return enabled != false || writableArea
+    }
+
+    static func keyboardAnchor(window: CGRect, field: CGRect?) -> CGRect {
+        if let field {
+            let clipped = window.intersection(field)
+            if !clipped.isEmpty && clipped.height <= 100 { return clipped }
+        }
+        return CGRect(x:window.midX-16,y:window.midY-16,width:32,height:32).intersection(window)
+    }
+
     enum Backspace { case select, key, reject }
 
     // Some accessibility bridges report a zero-length range for every index.
@@ -213,7 +230,7 @@ final class TargetFocus {
         let activity = backend is AXTargetBackend ? AXTargetEditor.localActivity : nil
         // The click is already posted. Let the destination make its field the
         // first responder. Web content can publish its AX focus a few turns later.
-        queue.asyncAfter(deadline:.now()+(point == nil ? 0 : 0.028)) { [weak self,backend,bounds] in
+        queue.asyncAfter(deadline:.now()+0.028) { [weak self,backend,bounds] in
             var candidate: TargetEditor?
             for delay in [0.0,0.045,0.095] {
                 if delay > 0 { Thread.sleep(forTimeInterval:delay) }
@@ -391,9 +408,9 @@ enum AXTarget {
         return attr(field,kAXFocusedAttribute) as? Bool == true
     }
 
-    static func editorRoute(_ object: AXUIElement) -> TargetEditorRules.Route? {
-        guard let role = role(object),
-              role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole else { return nil }
+    // Treat an unsupported optional attribute differently from a failed
+    // permission query. Do not silently downgrade an AX timeout to "safe".
+    static func protection(_ object: AXUIElement) -> (subrole: String?, protected: Bool)? {
         var sub: CFTypeRef?
         switch AXUIElementCopyAttributeValue(object,kAXSubroleAttribute as CFString,&sub) {
         case .success:
@@ -408,11 +425,18 @@ enum AXTarget {
         case .noValue, .attributeUnsupported: break
         default: return nil
         }
+        return (sub as? String,protected as? Bool == true)
+    }
+
+    static func editorRoute(_ object: AXUIElement) -> TargetEditorRules.Route? {
+        guard let role = role(object),
+              role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole else { return nil }
+        guard let safety = protection(object) else { return nil }
         let writableText = writable(object,kAXSelectedTextAttribute)
         let needsKeys = !writableText
-        return TargetEditorRules.route(role:role,subrole:sub as? String,
+        return TargetEditorRules.route(role:role,subrole:safety.subrole,
             enabled:attr(object,kAXEnabledAttribute) as? Bool,
-            protected:protected as? Bool == true,
+            protected:safety.protected,
             textWritable:writableText,rangeWritable:needsKeys && writable(object,kAXSelectedTextRangeAttribute),
             focused:needsKeys && attr(object,kAXFocusedAttribute) as? Bool == true,
             valueWritable:needsKeys && writable(object,kAXValueAttribute),
@@ -559,6 +583,12 @@ private final class AXTargetBackend: TargetBackend, @unchecked Sendable {
               let window = AXTarget.node(app,kAXFocusedWindowAttribute),
               let box = AXTarget.frame(window),
               AXTarget.active(app,window:window,in:bounds) else { return nil }
+        if point == nil {
+            miss = .validation
+            guard let editor = WindowKeyboard(app:app,window:window,bounds:bounds,box:box,pid:pid),
+                  editor.valid() else { return nil }
+            return editor
+        }
         var hit: AXUIElement?
         if let point {
             miss = .hit
@@ -580,7 +610,6 @@ private final class AXTargetBackend: TargetBackend, @unchecked Sendable {
         miss = .capability
         guard let route = AXTarget.editorRoute(field) else { return nil }
         miss = .validation
-        // Manual requests use the current field, never a previous tap or mouse location.
         let anchor = point ?? CGPoint(x:visible.midX,y:visible.midY)
         if let current = candidates(bounds).first(where:{ $0.pid == pid && $0.frame == box }) { remember(current) }
         var rect = visible
@@ -607,6 +636,17 @@ private final class AXTargetBackend: TargetBackend, @unchecked Sendable {
 // Return or shortcuts. Check the event's own UTF-16 payload before dispatch
 // so a long IME commit cannot be silently truncated or partially replayed.
 enum TargetKey {
+    static func post(_ op: TargetFocus.Edit, to pid: pid_t, permit: () -> Bool) -> Bool {
+        guard pid > 0, let source = CGEventSource(stateID:.privateState),
+              let (down,up) = events(op,source:source), CGPreflightPostEventAccess(),
+              permit(), !IsSecureEventInputEnabled(),
+              CGEventSource.flagsState(.combinedSessionState)
+                .intersection([.maskCommand,.maskControl,.maskAlternate,.maskShift]).isEmpty else { return false }
+        down.postToPid(pid)
+        up.postToPid(pid)
+        return true
+    }
+
     static func events(_ op: TargetFocus.Edit, source: CGEventSource?) -> (CGEvent,CGEvent)? {
         guard op.valid(multiline:false) else { return nil }
         let key = CGKeyCode(op == .backspace ? kVK_Delete : kVK_ANSI_A)
@@ -624,6 +664,67 @@ enum TargetKey {
             }
         }
         return (down,up)
+    }
+}
+
+// Only an explicit Pad keyboard request creates this receiver. The exact
+// frontmost window must stay wholly inside the approved display. An app
+// need not expose a text range, a writable AXValue or even a field frame.
+private final class WindowKeyboard: TargetEditor, @unchecked Sendable {
+    let multiline = false
+    let rect: CGRect
+    private let app, window: AXUIElement
+    private let field: AXUIElement?
+    private let pid: pid_t
+    private let bounds: CGRect
+    private let activity: [UInt32]
+
+    // Distinguish a custom window without an AX child from an IPC error.
+    private static func receiver(_ app: AXUIElement) -> (ok: Bool, field: AXUIElement?) {
+        var raw: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(app,kAXFocusedUIElementAttribute as CFString,&raw) {
+        case .noValue, .attributeUnsupported: return (true,nil)
+        case .success:
+            guard let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return (false,nil) }
+            return (true,(raw as! AXUIElement))
+        default: return (false,nil)
+        }
+    }
+
+    init?(app: AXUIElement, window: AXUIElement, bounds: CGRect, box: CGRect, pid: pid_t) {
+        let current = Self.receiver(app)
+        guard current.ok, AXTarget.pid(window) == pid else { return nil }
+        self.app = app
+        self.window = window
+        self.field = current.field
+        self.pid = pid
+        self.bounds = bounds
+        activity = AXTargetEditor.localActivity
+        rect = TargetEditorRules.keyboardAnchor(window:box.intersection(bounds),
+                                               field:current.field.flatMap(AXTarget.frame))
+    }
+
+    func valid() -> Bool {
+        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+              AXTargetEditor.localActivity == activity, AXTarget.active(app,window:window,in:bounds) else { return false }
+        let current = Self.receiver(app)
+        guard current.ok else { return false }
+        guard let field else { return current.field == nil }
+        guard let fresh = current.field, CFEqual(fresh,field), AXTarget.pid(fresh) == pid else { return false }
+        if let owner = AXTarget.node(fresh,kAXWindowAttribute), !CFEqual(owner,window) { return false }
+        guard let safety = AXTarget.protection(fresh) else { return false }
+        let isText = AXTarget.isEditor(fresh)
+        let enabled = AXTarget.attr(fresh,kAXEnabledAttribute) as? Bool
+        return TargetEditorRules.permitsKeyboard(
+            subrole:safety.subrole,protected:safety.protected,
+            readOnly:AXTarget.attr(fresh,"AXReadOnly") as? Bool == true,
+            editable:isText ? AXTarget.attr(fresh,"AXEditable") as? Bool : nil,
+            enabled:enabled,writableArea:enabled == false && AXTarget.role(fresh) == kAXTextAreaRole &&
+                AXTarget.writable(fresh,kAXSelectedTextAttribute))
+    }
+
+    func apply(_ op: TargetFocus.Edit, permit: () -> Bool) -> Bool {
+        TargetKey.post(op,to:pid) { self.valid() && permit() && self.activity == AXTargetEditor.localActivity }
     }
 }
 
@@ -674,17 +775,7 @@ private final class AXTargetEditor: TargetEditor, @unchecked Sendable {
     }
 
     private func postKey(_ op: TargetFocus.Edit, permit: () -> Bool) -> Bool {
-        guard let source = CGEventSource(stateID:.privateState),
-              let (down,up) = TargetKey.events(op,source:source), CGPreflightPostEventAccess(),
-              !IsSecureEventInputEnabled(), AXTarget.pid(field) == pid,
-              AXTarget.active(app,window:window,in:bounds),
-              let current = AXTarget.focused(app:app,window:window,system:system,hint:field), CFEqual(current,field),
-              CGEventSource.flagsState(.combinedSessionState)
-                  .intersection([.maskCommand,.maskControl,.maskAlternate,.maskShift]).isEmpty,
-              permit(), activity == Self.localActivity else { return false }
-        down.postToPid(pid)
-        up.postToPid(pid)
-        return true
+        TargetKey.post(op,to:pid) { self.valid() && permit() && self.activity == Self.localActivity }
     }
 
     func apply(_ op: TargetFocus.Edit, permit: () -> Bool) -> Bool {

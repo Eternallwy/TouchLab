@@ -14,6 +14,8 @@ final class ProductSession: ObservableObject {
     private var lan: ProductLAN?
     private weak var mesh: LiveMesh?
     private var gate = ProductGate()
+    private var manualKeyboard = false
+    private var keyboardOrder = KeyboardOrder()
     private var active = true
     private var greeted = false
     private var announced = false
@@ -37,6 +39,7 @@ final class ProductSession: ObservableObject {
     @Published private(set) var asking = false
     @Published private(set) var target: Screen?
     @Published private(set) var message = "等待 Pad 选择屏幕"
+    @Published private(set) var pathSummary = ""
 
     init(video: VideoShare, session: Session, scope: [Screen], secret: SymmetricKey,
          client: UInt64, mesh: LiveMesh?, end: @escaping (String) -> Void,
@@ -149,8 +152,19 @@ final class ProductSession: ObservableObject {
 
     func tapped(epoch: UInt32, id: UInt32, point: CGPoint) {
         guard canInput(epoch) else { return }
+        if manualKeyboard {
+            if let result = keyboardOrder.posted(id,now:now) {
+                if result.open { focus.keyboard(epoch:epoch,seq:result.seq) }
+                else { denyKeyboard(epoch,result.seq) }
+            }
+            return
+        }
         if !AXIsProcessTrusted() { notice("Mac 端需要辅助功能权限") }
         focus.tap(epoch:epoch,tapID:id,point:point)
+    }
+
+    private func denyKeyboard(_ epoch: UInt32, _ seq: UInt32) {
+        send("blur",Self.focusFields(epoch:epoch,origin:.keyboard(seq),id:0))
     }
 
     func revokeEditor() { focus.revoke() }
@@ -177,6 +191,7 @@ final class ProductSession: ObservableObject {
         guard active, let m = channel.open(data) else { return false }
         guard greeted else {
             guard m.t == "hi" else { return false }
+            manualKeyboard = m.manualKeyboard == true
             greeted = true
             mesh?.phase(.hello)
             lastPong = now
@@ -226,14 +241,23 @@ final class ProductSession: ObservableObject {
                   let seq = m.seq, seq > 0 else { return false }
             guard gate.acceptKeyboard(id:id,token:token,epoch:epoch,seq:seq) else { return true }
             mesh?.phase(.keyboardRequest)
-            guard canInput(epoch) else {
-                send("blur",Self.focusFields(epoch:epoch,origin:.keyboard(seq),id:0))
-                return true
+            guard canInput(epoch) else { denyKeyboard(epoch,seq); return true }
+            if !manualKeyboard { focus.keyboard(epoch:epoch,seq:seq); return true }
+            guard let tap = m.tap else { denyKeyboard(epoch,seq); return true }
+            focus.revoke()
+            switch keyboardOrder.request(seq:seq,tap:tap,now:now) {
+            case .open: focus.keyboard(epoch:epoch,seq:seq)
+            case .reject: denyKeyboard(epoch,seq)
+            case .wait:
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.45) { [weak self] in
+                    guard let self, self.gate.epoch == epoch, self.keyboardOrder.cancel(seq) else { return }
+                    self.denyKeyboard(epoch,seq)
+                }
             }
-            focus.keyboard(epoch:epoch,seq:seq)
         case "blur":
             guard let epoch = m.epoch, epoch == video.epoch, let tap = m.tap, let id = m.focus else { return true }
             if tap == 0, case .request(let seq) = m.keyboard {
+                if id == 0 { keyboardOrder.cancel(seq) }
                 focus.cancel(epoch:epoch,origin:.keyboard(seq),focusID:id)
             } else if tap > 0, m.keyboard == nil {
                 focus.cancel(epoch:epoch,origin:.tap(tap),focusID:id)
@@ -299,6 +323,7 @@ final class ProductSession: ObservableObject {
     func suspend() {
         controlLease.retire(at:now)
         gate.invalidate()
+        keyboardOrder = KeyboardOrder()
         cancel?()
         focus.reset()
         Session.cancelSwipeCheck()
@@ -316,12 +341,13 @@ final class ProductSession: ObservableObject {
 
     private func state(held: Bool? = nil) -> [String:Any] {
         let swipe = session.direct && (chosen.map { Session.canTargetSwipe($0.geometry) } ?? false)
-        return gate.state(live:session.direct,swipe:swipe,held:held)
+        return gate.state(live:session.direct,swipe:swipe,held:held,manualKeyboard:manualKeyboard)
     }
 
     private func newTarget() {
         guard let screen = chosen, video.activeScreen == screen, !paused else { return }
         needsRecovery = false
+        keyboardOrder = KeyboardOrder()
         gate.target(video.epoch)
         mesh?.phase(.target)
         message = "等待 Pad 显示目标画面"
@@ -336,6 +362,7 @@ final class ProductSession: ObservableObject {
         message = "控制已暂停，等待网络恢复…"
         // The screen binding survives. No gesture or editor does.
         cancel?()
+        keyboardOrder.cancel()
         focus.revoke()
         send("control",state(held:true))
     }
@@ -441,7 +468,12 @@ final class ProductSession: ObservableObject {
     func tick(_ t: TimeInterval) {
         guard active else { return }
         if t >= authorizedUntil || t-lastPong >= 10 { fail("连接已过期，请重新扫码。"); return }
-        if greeted && t-lastPing >= 2 { lastPing = t; send("ping") }
+        if greeted && t-lastPing >= 2 {
+            lastPing = t
+            let path = mesh?.pathSummary ?? "局域网连接"
+            if pathSummary != path { pathSummary = path }
+            send("ping")
+        }
         if asking && t >= requestUntil { asking = false; notice("Mac 未允许控制") }
         if (controlling || controlLease.held) && !session.direct { fail("控制权限已撤销。"); return }
         holdIfNeeded(at:t)

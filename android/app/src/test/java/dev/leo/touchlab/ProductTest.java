@@ -336,6 +336,57 @@ public final class ProductTest {
         assert state.requestKeyboard() == 0; // Viewing does not imply typing.
     }
 
+    private static void manualOnlyKeyboard() {
+        ControlTarget state = new ControlTarget();
+        ControlTarget.Screen a = new ControlTarget.Screen(1,"内建屏",3024,1964,0,0);
+        ControlTarget.Screen b = new ControlTarget.Screen(2,"外接屏",2560,1440,-2560,0);
+        assert state.offer(new ControlTarget.Screen[]{a,b},1,true);
+        int id = state.select(1);
+        assert state.target(id,1,2,true,true);
+        state.rendered(2,1);
+        assert state.frameToConfirm() == 1 && state.confirm(id,2,true,true,true,true);
+        assert state.manualKeyboard() && state.lastScreenTap() == 0;
+        int initial = state.requestKeyboard();
+        assert initial > 0 && state.allocateEdit(1) == 0; // No typing before a grant.
+        state.tapped(40);
+        state.tapped(41);
+        assert state.lastScreenTap() == 41 && state.tap() == 0 && !state.hasSource();
+        assert !state.grant(2,40,1) && !state.grant(2,41,1) && !state.grant(2,0,initial,1);
+        assert !state.focusExpired(2000) && state.swipe();
+
+        // No wait for a UDP response. Only the request includes the tap ID.
+        int request = state.requestKeyboard();
+        assert request > initial && state.lastScreenTap() == 41;
+        assert !state.grant(2,41,request,2) && state.grant(2,0,request,2);
+        assert state.allocateEdit(2) == 1 && state.allocateEdit(2) == 2; // Text and backspace.
+        assert state.waitForEdits() && state.keyboardAfterEdits();
+        assert state.edited(2,2,1,true) && state.outstanding() == 1;
+        assert state.requestKeyboard() == 0;
+        assert state.edited(2,2,2,true) && state.outstanding() == 0 && state.keyboardAfterEdits();
+        state.blur();
+        int reopened = state.requestKeyboard();
+        assert reopened > request && !state.keyboardAfterEdits() && state.lastScreenTap() == 41;
+        assert !state.grant(2,0,request,2) && state.grant(2,0,reopened,3);
+        assert state.allocateEdit(2) == 0 && state.allocateEdit(3) == 1;
+        assert state.waitForEdits();
+        state.cancelKeyboardWait();
+        assert !state.keyboardAfterEdits() && state.outstanding() == 1;
+        assert state.waitForEdits() && state.hold(id,1,2,true,true,true);
+        assert !state.keyboardAfterEdits() && !state.edited(2,3,1,true);
+        assert state.hold(id,1,2,true,true,false) && state.resumeInput(2,true,true);
+        assert state.lastScreenTap() == 41 && state.manualKeyboard() && !state.hasSource();
+        int pending = state.requestKeyboard();
+        int next = state.select(2);
+        assert state.lastScreenTap() == 0 && !state.manualKeyboard();
+        assert state.target(next,2,3,true,true);
+        state.rendered(3,1);
+        assert state.frameToConfirm() == 1 && state.confirm(next,3,true,true,true,true);
+        assert !state.grant(2,0,pending,4) && state.lastScreenTap() == 0;
+        assert state.requestKeyboard() > pending;
+        state.suspend();
+        assert !state.manualKeyboard() && !state.hasSource() && state.requestKeyboard() == 0;
+    }
+
     private static void keyboardRetry() {
         long now = 1000, due = now + ImeCommit.ShowRetry.DELAY_MS;
         ImeCommit.ShowRetry unseen = new ImeCommit.ShowRetry(now);
@@ -490,6 +541,7 @@ public final class ProductTest {
         pauseHints();
         automaticSwipe();
         manualKeyboard();
+        manualOnlyKeyboard();
         keyboardRetry();
         editor();
         udp();
@@ -497,5 +549,6 @@ public final class ProductTest {
         System.out.println("PASS   TLP1 选屏、渲染回执、会话加密、能力锁定、三指代次、组词、同屏停控、提前换代与未确认输入撤销");
         System.out.println("PASS   TLP1 切屏后自动放行三指、撤销三指后仍可点按和编辑、停控保护");
         System.out.println("PASS   TLP1 手动键盘能力协商、自动点按隔离、拒绝与迟到回执、换屏及停控撤销");
+        System.out.println("PASS   TLP1 手动模式点按不弹键盘、同屏点按顺序、编辑确认后重开、换屏及停控清理");
     }
 }

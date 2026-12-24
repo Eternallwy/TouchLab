@@ -24,7 +24,7 @@ struct ProductWire {
         let t: String
         let epoch, token, id, frame, tap, focus, seq: UInt32?
         let text, op: String?
-        let speed, held: Bool?
+        let speed, held, manualKeyboard: Bool?
         let keyboard: Keyboard?
     }
     private let outgoing: SymmetricKey
@@ -100,11 +100,14 @@ struct ProductGate {
         guard let id, let value, id > 0, value > 0 else { return false }
         return id == request && value == epoch
     }
-    func state(live: Bool, swipe: Bool, held: Bool? = nil) -> [String:Any] {
+    func state(live: Bool, swipe: Bool, held: Bool? = nil, manualKeyboard: Bool = false) -> [String:Any] {
         var fields: [String:Any] = ["id":request,"token":token,"epoch":epoch,
                                     "live":live,"swipe":swipe && live,"checking":false]
         if let held { fields["held"] = held }
-        if live && ready { fields["keyboard"] = true }
+        if live && ready {
+            fields["keyboard"] = true
+            if manualKeyboard { fields["manualKeyboard"] = true }
+        }
         return fields
     }
     // The request sequence belongs to the session and survives screen changes.
@@ -121,6 +124,36 @@ struct ProductGate {
     mutating func unlock(epoch value: UInt32, sent: Bool, recent: Bool) -> Bool {
         guard !ready, frame != nil, value == epoch, sent, recent else { return false }
         ready = true
+        return true
+    }
+}
+
+// The ordered keyboard request can beat the UDP mouse-up. Only a click
+// already posted to macOS may release it, never a timeout or a later click.
+struct KeyboardOrder {
+    enum Decision: Equatable { case open, wait, reject }
+    private(set) var lastTap: UInt32 = 0
+    private(set) var waiting: (seq: UInt32,tap: UInt32,until: TimeInterval)?
+
+    mutating func request(seq: UInt32, tap: UInt32, now: TimeInterval) -> Decision {
+        waiting = nil
+        if tap == lastTap { return .open }
+        guard tap > lastTap else { return .reject }
+        waiting = (seq,tap,now+0.45)
+        return .wait
+    }
+
+    mutating func posted(_ tap: UInt32, now: TimeInterval) -> (seq: UInt32, open: Bool)? {
+        guard tap > lastTap else { return nil }
+        lastTap = tap
+        guard let w = waiting, tap >= w.tap else { return nil }
+        waiting = nil
+        return (w.seq,tap == w.tap && now < w.until)
+    }
+
+    @discardableResult mutating func cancel(_ seq: UInt32? = nil) -> Bool {
+        guard let w = waiting, seq == nil || seq == w.seq else { return false }
+        waiting = nil
         return true
     }
 }

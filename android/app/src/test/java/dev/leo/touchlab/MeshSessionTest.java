@@ -71,12 +71,17 @@ public final class MeshSessionTest implements MeshSession.Listener {
                 INVITE.replace("30001","01"), INVITE.replace("10.0.0.8","192.168.9.2"),
                 INVITE.replace("30001","65536"), INVITE.replace(KEY,"short"), INVITE.replace(KEY,KEY+"\nSTOP"),
                 INVITE.replace(KEY,KEY+" a"), INVITE.replace(PAIR,PAIR+"1"), INVITE.replace(PAIR,"")}) invalid(bad);
+        assert new MeshSession.Code(UDP).routeProgress.contains("尝试 P2P 直连");
+        assert !new MeshSession.Code(RELAY).routeProgress.contains("直连");
+        assert !new MeshSession.Code(WAN.replace("wan-auto","wan-direct")).routeProgress.contains("中继");
         MeshSession.Stats stats=new MeshSession.Stats();
+        assert new MeshSession.Stats(true,true).receivedRoute().equals("最近收包 · 待确认");
         for (String row : new String[]{"STATS 99 0 0 直连","STATS 99 25 0 中继","STATS 99 25 0 中继",
                 "STATS 99 25 12 其他","STATS 100 32 12 混合"}) {
             String[] fields=row.split(" ");
             stats=new MeshSession.Stats(stats,fields);
             assert fields[4].equals(stats.route);
+            assert stats.receivedRoute().equals("最近收包 · "+("直连".equals(fields[4]) ? "P2P 直连" : fields[4]));
         }
         assert stats.line().equals("PAD_MESH direct=100 relay=32 other=12");
         // Only the delta of actual traffic determines the toolbar route.
@@ -283,6 +288,7 @@ public final class MeshSessionTest implements MeshSession.Listener {
                 s=new MeshSession.Stats(s,new String[]{"STATS",f[0],f[1],"0"},
                         new String[]{"UDPSTATS",f[2],f[3],f[4]});
                 assert s.route.equals(paths[i++]) && s.fast=="1".equals(f[4]);
+                assert s.receivedRoute().contains("P2P") == "直连".equals(s.route);
             }
             assert s.line().equals("PAD_MESH direct=6 relay=26 other=0\nPAD_UDP udp=18 tcp=8 fast=1");
             for (String row : new String[]{"18 9 1","17 11 1","21 7 1","20 8 01","20 8 2","20 8 -1",

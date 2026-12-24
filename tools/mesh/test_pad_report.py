@@ -449,6 +449,11 @@ class PadReportTests(unittest.TestCase):
             return summarize(self.root)
         self.assertIn("编辑确认 10 次", report(""))
         self.assertNotIn("Pad 暂停输入", report(""))
+        self.assertNotIn("手动请求键盘", report(""))
+        keyboard = "\nPAD_KEYBOARD keyboardRequests=7 manualIme="
+        self.assertIn("Pad 手动请求键盘 7 次，手动打开输入法 5 次。", report(keyboard+"5"))
+        for value in ("5 private", "-1", "５", "1234567890123"):
+            self.assertNotIn("手动请求键盘", report(keyboard+value))
         self.assertNotIn("空闲时未弹出", report(extra))
         self.assertIn("空闲时未弹出暂停提示即恢复 1 次", report(extra+" quietResumes=1"))
         self.assertNotIn("空闲时未弹出", report(extra+" quietResumes=1 hidden"))

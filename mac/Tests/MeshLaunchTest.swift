@@ -151,7 +151,11 @@ struct MeshLaunchTest {
 
         var old = MeshDatagrams(enabled:false)
         precondition(old.canStart && !old.begin("UDP 1") && !old.expect(0))
+        precondition(old.helperEnvironment(reporting:true).isEmpty)
+        precondition(old.relayCeiling(reporting:false,configuredPace:nil) == nil)
         var udp = MeshDatagrams(enabled:true)
+        precondition(udp.helperEnvironment(reporting:false) == ["TOUCHLAB_ROUTE_STATS":"1"])
+        precondition(udp.helperEnvironment(reporting:true) == ["TOUCHLAB_ROUTE_STATS":"1","TOUCHLAB_P2P_STATS":"1"])
         precondition(!udp.canStart && !udp.expect(0))
         for invalid in ["UDP","UDP  0","UDP 2","UDP 01","UDP 1 0"] { precondition(!udp.begin(invalid)) }
         precondition(udp.begin("UDP 1") && udp.canStart && !udp.begin("UDP 0"))
@@ -169,12 +173,16 @@ struct MeshLaunchTest {
         let routeSample = ["ROUTE","1","1","5","0","1","0"]
         precondition(!udp.selectedDirect && old.routeReport(routeSample)==nil)
         for invalid in ["ROUTE 0 0 0 0 0", "ROUTE 0 0 0 0 0 0 extra", "ROUTE 00 0 0 0 0 0",
-                        "ROUTE +1 0 0 0 0 0", "ROUTE 1234567890123 1 0 0 1 0"] {
+                        "ROUTE +1 0 0 0 0 0", "ROUTE 1234567890123 1 0 0 1 0",
+                        "ROUTE 1 0 0 0 1 0", "ROUTE 2 2 0 0 2 0", "ROUTE 1 1 0 0 0 1"] {
             precondition(udp.routeReport(invalid.components(separatedBy:" "))==nil)
         }
+        precondition(udp.selection == "待确认" && udp.relayCeiling(reporting:false,configuredPace:nil) == 7_600_000)
         let p2p = ["P2P","1","2","7","1","2","1"]
         precondition(udp.p2pReport(p2p)==nil)
         precondition(udp.routeReport(routeSample)=="TL_PHASE mac-route 1 1 5 0 1 0")
+        precondition(udp.selection == "P2P 直连" && udp.relayCeiling(reporting:false,configuredPace:nil) == nil)
+        precondition(udp.relayCeiling(reporting:true,configuredPace:4_000_000) == nil)
         for invalid in ["P2P 1 0 7 1 2 3", "P2P 1 0 7 1 2 1 extra", "P2P +1 0 7 1 2 1"] {
             precondition(udp.p2pReport(invalid.components(separatedBy:" "))==nil)
         }
@@ -186,6 +194,22 @@ struct MeshLaunchTest {
         precondition(udp.p2pReport(["P2P","0","0","8","1","0","0"]) != nil)
         precondition(udp.selectedDirect && udp.expect(25) && udp.record(stats))
         precondition(udp.routeReport(["ROUTE","1","1","6","0","1","1"]) != nil && !udp.selectedDirect)
+        precondition(udp.selection == "备用私网通道" && udp.relayCeiling(reporting:false,configuredPace:nil) == 7_600_000)
+        precondition(udp.relayCeiling(reporting:true,configuredPace:4_000_000) == 4_000_000)
+        // With no lab diagnostics a fast relay is still capped. One direct
+        // ping cannot lift the cap. Upgrading cannot change received bytes.
+        var normal = MeshDatagrams(enabled:true)
+        let fast = ["UDPSTATS","10","15","1"]
+        precondition(normal.begin("UDP 1") && normal.expect(25) && normal.record(fast))
+        precondition(normal.routeReport(["ROUTE","1","0","2","0","0","0"]) != nil)
+        precondition(normal.selection == "UDP 中继" && normal.relayCeiling(reporting:false,configuredPace:nil) == 7_600_000)
+        precondition(normal.expect(25) && normal.record(fast) && normal.routeReport(routeSample) != nil)
+        precondition(normal.status.contains("本端视频选路 · P2P 直连") && normal.status.contains("UDP 10 B  TCP 15 B"))
+        precondition(normal.relayCeiling(reporting:false,configuredPace:nil) == nil)
+        precondition(normal.expect(25) && normal.record(fast))
+        precondition(normal.routeReport(["ROUTE","1","1","6","0","1","1"]) != nil)
+        precondition(normal.selection == "UDP 中继" && normal.relayCeiling(reporting:false,configuredPace:nil) == 7_600_000)
+        print("PASS   普通会话按选路切换中继限速，P2P 探测与接收字节分开显示")
         print("PASS   UDP 快速路径与收包计数独立，拒绝越序、溢出、倒退和不匹配的中继统计")
 
         for flags in ["0 0", "1 0", "1 1"] {

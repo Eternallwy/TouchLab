@@ -49,7 +49,7 @@ final class MeshSession implements AutoCloseable {
     }
 
     static final class Code {
-        final String confirmation;
+        final String confirmation, routeProgress;
         // All TL4 modes keep the same input safety limits. Only explicit
         // UDP invitations can negotiate the faster video profile.
         final boolean relay443, auto443, selfHosted, udp;
@@ -96,6 +96,9 @@ final class MeshSession implements AutoCloseable {
                     throw new IllegalArgumentException();
                 confirmation="本地私网 · "+("direct".equals(mode) ? "直连" : "中继");
             }
+            routeProgress="wan-auto".equals(mode) ? "正在尝试 P2P 直连，同时检查中继线路…"
+                    : ("direct".equals(mode) || "wan-direct".equals(mode)) ? "正在尝试 P2P 直连…"
+                    : "正在检查中继线路…";
             // Field 4 is a certificate pin for TL3/TL4 or the device's LAN IP for TL2.
             // The gesture key must never be sent to the networking helper.
             command="pad "+mode+" "+control+" "+endpoint+" "+fields[4]+" "+fields[5]
@@ -233,6 +236,10 @@ final class MeshSession implements AutoCloseable {
         private static long bytes(String field) {
             if (!field.matches("0|[1-9][0-9]{0,18}")) throw new IllegalArgumentException();
             return Long.parseLong(field);
+        }
+
+        String receivedRoute() {
+            return "最近收包 · "+("直连".equals(route) ? "P2P 直连" : route);
         }
 
         String line() {

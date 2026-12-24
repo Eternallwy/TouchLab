@@ -366,6 +366,9 @@ private struct ActiveHost: View {
             } else {
                 Text(product.target?.name ?? "共享屏幕").font(.title2.weight(.semibold))
                 Text(product.message).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                if !product.pathSummary.isEmpty {
+                    Text(product.pathSummary).font(.caption).foregroundStyle(.secondary)
+                }
                 if !video.stats.isEmpty { Text(video.stats).font(.caption).foregroundStyle(.secondary) }
                 if session.direct && NSScreen.screens.count > 1 {
                     Divider()

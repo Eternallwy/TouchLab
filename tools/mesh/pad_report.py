@@ -533,6 +533,11 @@ def summarize(folder: Path) -> str:
             if quiet is not None:
                 lines.append(f"Pad 空闲时未弹出暂停提示即恢复 {quiet} 次。")
             break
+    for sample in reversed(samples):
+        keyboard = re.search(rf"^PAD_KEYBOARD keyboardRequests={_BYTES} manualIme={_BYTES}$", sample[2], re.M)
+        if keyboard:
+            lines.append(f"Pad 手动请求键盘 {keyboard[1]} 次，手动打开输入法 {keyboard[2]} 次。")
+            break
     for source, rows, prefix in (
         ("Mac", reversed(log), r"[0-9]+(?:\.[0-9]+)? TL_PHASE mac-route"),
         ("Pad", (line for row in reversed(samples) for line in row[2].splitlines()), "PAD_ROUTE"),

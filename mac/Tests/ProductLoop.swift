@@ -77,7 +77,7 @@ struct ProductLoop {
         lan = try ProductLAN(local:udp.local,peer:host,accept:{ data in
             guard let msg = cipher.open(data) else { return false }
             if msg.t == "hi" {
-                guard gate.select(1,token:7) else { return false }
+                guard msg.manualKeyboard == true, gate.select(1,token:7) else { return false }
                 gate.target(18)
                 return lan.send(cipher.seal("target",["epoch":18,"id":1,"token":gate.token])!)
             }
@@ -97,13 +97,13 @@ struct ProductLoop {
                 guard ignoredDuplicate, let id = msg.id, let epoch = msg.epoch, let frame = msg.frame else { return false }
                 gate.render(id,epoch:epoch,frame:frame)
                 guard gate.unlock(epoch:19,sent:true,recent:true) else { return false }
-                let offer = gate.state(live:true,swipe:true)
+                let offer = gate.state(live:true,swipe:true,manualKeyboard:true)
                 enabled = true
                 return lan.send(cipher.seal("control",offer)!)
             }
             guard gate.ready, let epoch = msg.epoch, epoch == gate.epoch else { return false }
             if msg.t == "keyboard" {
-                guard let id = msg.id, let token = msg.token, let seq = msg.seq,
+                guard msg.tap == 0, let id = msg.id, let token = msg.token, let seq = msg.seq,
                       gate.acceptKeyboard(id:id,token:token,epoch:epoch,seq:seq) else { return false }
                 if revoked && seq == 2 {
                     return lan.send(cipher.seal("blur",["epoch":gate.epoch,"tap":0,"keyboard":seq,"focus":0])!)

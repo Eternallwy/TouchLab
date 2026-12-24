@@ -82,6 +82,18 @@ struct TargetFocusTest {
         precondition(visible(offscreen,nil,true,true) == nil)
         precondition(visible(win,click,false,false) == win)
         print("PASS   缺少控件位置时校验窗口归属与精确命中，拒绝屏外坐标")
+        func allows(_ sub: String? = nil, protected: Bool = false, readOnly: Bool = false,
+                    editable: Bool? = nil, enabled: Bool? = nil, area: Bool = false) -> Bool {
+            Rules.permitsKeyboard(subrole:sub,protected:protected,readOnly:readOnly,
+                                 editable:editable,enabled:enabled,writableArea:area)
+        }
+        precondition(allows() && allows(kAXSearchFieldSubrole))
+        precondition(!allows(kAXSecureTextFieldSubrole) && !allows(protected:true))
+        precondition(!allows(readOnly:true) && !allows(editable:false))
+        precondition(!allows(enabled:false) && allows(enabled:false,area:true))
+        precondition(Rules.keyboardAnchor(window:win,field:nil).midX == win.midX)
+        precondition(Rules.keyboardAnchor(window:win,field:offscreen).midX == win.midX)
+        print("PASS   手动键盘无需控件几何或选区，独立拒绝安全、只读和禁用控件")
         let pair = TargetKey.events(.insert("中文👩‍💻e\u{301}"),source:nil)!
         precondition(pair.0.type == .keyDown && pair.1.type == .keyUp && pair.0.flags.isEmpty)
         precondition(TargetKey.events(.backspace,source:nil)?.0.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Delete))

@@ -20,8 +20,8 @@ final class ControlTarget {
 
     private Screen[] screens = new Screen[0];
     private int request, desired, epoch, visible, sent, tap, focus, nextEdit, lastEdit;
-    private int keyboard, nextKeyboard;
-    private boolean keyboardSupported;
+    private int keyboard, nextKeyboard, lastScreenTap;
+    private boolean keyboardSupported, manualKeyboard, keyboardAfterEdits;
     private int renderedEpoch, renderedFrame, interruptedRequest, interruptedEpoch;
     private boolean target, ready, live, swipe, needsResume, inputPaused, held;
 
@@ -45,6 +45,10 @@ final class ControlTarget {
     int tap() { return tap; }
     int keyboard() { return keyboard; }
     boolean keyboardSupported() { return keyboardSupported; }
+    boolean manualKeyboard() { return manualKeyboard; }
+    int lastScreenTap() { return lastScreenTap; }
+    boolean keyboardAfterEdits() { return keyboardAfterEdits; }
+    void cancelKeyboardWait() { keyboardAfterEdits = false; }
     boolean hasSource() { return tap != 0 || keyboard != 0; }
     boolean currentSource(int lastTap) { return keyboard != 0 || (tap > 0 && tap == lastTap); }
     boolean focusExpired(long ageMillis) { return hasSource() && focus == 0 && ageMillis >= 1500; }
@@ -65,8 +69,9 @@ final class ControlTarget {
     }
 
     void suspend() {
-        ready = target = swipe = needsResume = inputPaused = held = keyboardSupported = false;
-        sent = 0;
+        ready = target = swipe = needsResume = inputPaused = held = false;
+        keyboardSupported = manualKeyboard = false;
+        sent = lastScreenTap = 0;
         blur();
     }
 
@@ -142,8 +147,8 @@ final class ControlTarget {
     boolean surfaceReset() {
         if (sent != 0) needsResume = true;
         renderedEpoch = renderedFrame = 0;
-        sent = 0;
-        ready = inputPaused = held = keyboardSupported = false;
+        sent = lastScreenTap = 0;
+        ready = inputPaused = held = keyboardSupported = manualKeyboard = false;
         blur();
         return needsResume;
     }
@@ -159,28 +164,45 @@ final class ControlTarget {
     }
 
     boolean confirm(int id,int generation,boolean control,boolean gestures,boolean keyboardCapability) {
+        return confirm(id,generation,control,gestures,keyboardCapability,false);
+    }
+
+    boolean confirm(int id,int generation,boolean control,boolean gestures,boolean keyboardCapability,boolean manual) {
         if (!target || interrupted() || id != request || generation != epoch || sent == 0 || renderedEpoch != epoch
                 || control != live) return false;
         ready = true;
         swipe = gestures;
         keyboardSupported = control && keyboardCapability;
+        manualKeyboard = keyboardSupported && manual;
         visible = desired;
         return true;
     }
 
     void tapped(int stroke) {
         blur();
-        if (active() && stroke > 0) tap = stroke;
+        if (!active() || stroke <= 0) return;
+        // The new host uses this only to order the keyboard request behind
+        // a UDP click. It never grants an editor in response to the click.
+        lastScreenTap = stroke;
+        if (!manualKeyboard) tap = stroke;
     }
 
     boolean canRequestKeyboard() {
         return active() && keyboardSupported && focus == 0 && keyboard == 0 && nextKeyboard < Integer.MAX_VALUE;
     }
 
+    // Closing the IME must not cancel an edit already in flight. Remember
+    // only a new button press until the final receipt, never any input.
+    boolean waitForEdits() {
+        if (!active() || !manualKeyboard || focus == 0 || outstanding() == 0) return false;
+        keyboardAfterEdits = true;
+        return true;
+    }
+
     // Manual requests share neither IDs nor timing with UDP taps. Never recycle
     // a request number within this session, even across a pause or a new screen.
     int requestKeyboard() {
-        // Do not let an ordered keyboard request overtake a UDP tap.
+        // Older hosts must resolve their automatic tap first.
         if (!canRequestKeyboard() || tap != 0) return 0;
         return keyboard = ++nextKeyboard;
     }
@@ -216,7 +238,10 @@ final class ControlTarget {
         return pending ? Revocation.UNCONFIRMED : Revocation.CLEARED;
     }
 
-    void blur() { tap = keyboard = focus = nextEdit = lastEdit = 0; }
+    void blur() {
+        keyboardAfterEdits = false;
+        tap = keyboard = focus = nextEdit = lastEdit = 0;
+    }
 
     boolean matches(int generation,int id) {
         return active() && generation == epoch && focus > 0 && id == focus;

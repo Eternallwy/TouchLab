@@ -327,13 +327,14 @@ final class LivePanel {
         wipe();
         pending(true);
         final String policy=code.auto443 ? "\n"+MeshSession.Code.AUTO_NOTICE : "";
-        status("正在接入私网…"+policy);
+        final String routeProgress=product ? code.routeProgress : "已接入私网，正在等待 Mac…"+policy;
+        status(product ? "正在建立实时连接…" : "正在接入私网…"+policy);
         final int attempt=++generation;
         final boolean relay443=code.relay443;
         mesh=new MeshSession(new MeshSession.Listener() {
             @Override public void waiting() {
                 host.runOnUiThread(()->{
-                    if (attempt==generation) status("已接入私网，正在等待 Mac…"+policy);
+                    if (attempt==generation) status(routeProgress);
                 });
             }
             @Override public void ready(String localInvite,int videoPort) {
