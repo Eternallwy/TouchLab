@@ -208,6 +208,27 @@ public final class ProductTest {
         assert !state.interrupted() && !state.ready() && !state.target(next,2,8,true,true);
     }
 
+    private static void pauseHints() {
+        ControlTarget.PauseHint hint = new ControlTarget.PauseHint();
+        assert !hint.reveal(1000,true);
+        hint.begin(1000,false);
+        assert !hint.visible() && !hint.reveal(1550,false);
+        hint.clear(); // A quiet recovery leaves no delayed warning.
+        assert !hint.reveal(2000,false) && !hint.visible();
+        hint.begin(2100,false);
+        assert hint.reveal(2110,true) && hint.visible();
+        assert !hint.reveal(2120,true); // Repeated touches don't rebuild the overlay.
+        hint.clear();
+        hint.begin(3000,false);
+        assert !hint.reveal(3749,false) && hint.reveal(3750,false);
+        assert hint.visible() && !hint.reveal(4000,false);
+        hint.clear();
+        hint.begin(4100,true);
+        assert hint.visible(); // Active input, an editor or an uncertain result.
+        hint.clear();
+        assert !hint.visible() && !hint.reveal(5100,true);
+    }
+
     private static void automaticSwipe() {
         ControlTarget state = new ControlTarget();
         ControlTarget.Screen a = new ControlTarget.Screen(1,"内建屏",3024,1964,0,0);
@@ -375,6 +396,7 @@ public final class ProductTest {
         target();
         recovery();
         inputPause();
+        pauseHints();
         automaticSwipe();
         editor();
         udp();

@@ -197,6 +197,32 @@ final class ControlTarget {
         return true;
     }
 
+    // Presentation only. The input gate closes immediately, even when
+    // an idle pause ends before the user needs to see a warning.
+    static final class PauseHint {
+        private static final long IDLE_DELAY_MS = 750;
+        private long deadline;
+        private boolean shown;
+
+        void begin(long now,boolean interrupted) {
+            deadline = now + IDLE_DELAY_MS;
+            shown = interrupted;
+        }
+
+        boolean reveal(long now,boolean attempted) {
+            if (deadline == 0 || shown || (!attempted && now < deadline)) return false;
+            shown = true;
+            return true;
+        }
+
+        boolean visible() { return shown; }
+
+        void clear() {
+            deadline = 0;
+            shown = false;
+        }
+    }
+
     /** Bind an exact codec media timestamp to an already decoded access unit. */
     static final class Frames {
         private final long[] times = new long[32];

@@ -64,6 +64,17 @@ class BurstTest(unittest.TestCase):
         self.assertEqual(video['mac_gap_ms'], '125')
         self.assertEqual(video['gap_ms'], '156')
 
+    def test_video_load_leaves_control_and_upstream_unchanged(self):
+        for pipe, video, count in ((self.control, False, 1), (self.video, True, 20)):
+            lane = pad_burst.Lane(pipe, pipe, video, 0, loaded=True)
+            lane.send()
+            lane.echo()
+            self.assertEqual([len(data) for data in pipe.requests], [68])
+            self.assertEqual(len(set(pipe.responses)), count)
+            self.assertTrue(all(len(data)==lane.size for data in pipe.responses))
+        with self.assertRaisesRegex(SystemExit, 'requires'):
+            pad_network.run(['wan-auto','443','','','','','ip'], loaded=True)
+
     def test_reversed_and_late(self):
         lane = pad_burst.Lane(self.video, self.video, True, 0)
         with patch.object(pad_burst.time, 'monotonic', lambda: self.now):
@@ -101,9 +112,16 @@ class BurstTest(unittest.TestCase):
             while self.video.stdout.queue:
                 lane.receive()
 
-    def test_no_udp_no_test(self):
-        with self.assertRaisesRegex(SystemExit, 'requires a UDP'):
-            pad_network.run(['wan-auto','443','','','','','ip'], burst=True)
+    def test_burst_requires_self_hosted_automatic_route(self):
+        with patch.object(pad_network, 'udp', side_effect=RuntimeError('open test socket')) as open_socket:
+            for mode, endpoint in [('wan-auto', 'host.pinggy.link'), ('wan-relay', 'ip'),
+                                   ('wan-relay', 'udp')]:
+                with self.assertRaisesRegex(SystemExit, 'requires'):
+                    pad_network.run([mode,'443','','','','',endpoint], burst=True)
+            open_socket.assert_not_called()
+            for endpoint in ('ip', 'udp'):
+                with self.assertRaisesRegex(RuntimeError, 'open test socket'):
+                    pad_network.run(['wan-auto','443','','','','',endpoint], burst=True)
 
 
 if __name__ == '__main__':

@@ -31,11 +31,12 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     private final SessionStream stream;
     private final PadStyle ui;
     private final ControlTarget target = new ControlTarget();
+    private final ControlTarget.PauseHint pauseHint = new ControlTarget.PauseHint();
     private final FrameLayout chrome;
     private enum Sheet { NONE, SELECT, GESTURES, QUALITY, LEAVE, ASK }
     private Sheet sheet = Sheet.NONE;
     private boolean closed, manual, timedOut, fallback, lostScreen, tools, speed;
-    private boolean unconfirmedEdit, editorInterrupted, gestureInterrupted;
+    private boolean unconfirmedAction, editorInterrupted, gestureInterrupted;
     private long waitSince, stoppedAt, editAt, tappedAt;
     private static final String NO_SWIPE = "此屏暂不支持三指切换，点按和滚动仍可用";
     private static final String UNCERTAIN = "上次操作结果未确认，请先核对，勿重复操作";
@@ -48,7 +49,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     private final int[] rect = new int[4];
     private final Rect hit = new Rect();
     private int frames, confirmed, grants, committed, rejected, visibleImes;
-    private int inputPauses, automaticResumes, earlyTargets;
+    private int inputPauses, automaticResumes, earlyTargets, quietResumes;
     private long inputRevision;
     private long worstIme;
 
@@ -94,7 +95,8 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     String stats() {
         return "PAD_SESSION frame="+frames+" control="+confirmed+" focus="+grants+" edited="+committed
                 +" rejected="+rejected+" ime="+visibleImes+" imeMaxMs="+worstIme
-                +" inputPauses="+inputPauses+" autoResume="+automaticResumes+" earlyTarget="+earlyTargets+"\n";
+                +" inputPauses="+inputPauses+" autoResume="+automaticResumes+" earlyTarget="+earlyTargets
+                +" quietResumes="+quietResumes+"\n";
     }
 
     private static long now() { return SystemClock.elapsedRealtime(); }
@@ -301,6 +303,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     }
 
     private void stopInput() {
+        pauseHint.clear();
         editorInterrupted = gestureInterrupted = false;
         editorRevokedUntil = 0;
         client.target(0,false);
@@ -312,15 +315,19 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
 
     private void freezeInput(int tap,int focus,int pending) {
         // The host may revoke the editor immediately before its hold.
-        unconfirmedEdit |= pending > 0 || now() < uncertainUntil;
-        editorInterrupted |= editor != null || now() < editorRevokedUntil;
-        gestureInterrupted |= link.motion.contact.held() || link.motion.engine.active();
+        long time = now();
+        unconfirmedAction |= client.takeUnknownRelease() || pending > 0 || time < uncertainUntil;
+        editorInterrupted |= editor != null || time < editorRevokedUntil;
+        editorRevokedUntil = 0;
+        gestureInterrupted |= link.motion.contact.held() || link.motion.engine.active() || (tap != 0 && focus == 0);
+        pauseHint.begin(time,editorInterrupted || gestureInterrupted || unconfirmedAction);
         inputPauses++;
         touch.interrupt("控制已暂停，请重新落指");
         if (tap != 0) stream.send("blur","epoch",target.epoch(),"tap",tap,"focus",focus);
         editAt = 0;
         hideEditor(false);
-        paint();
+        // Avoid removing local controls under a finger during a quiet gap.
+        if (pauseHint.visible() || (focus != 0 && tools)) paint();
     }
 
     private void resume() {
@@ -397,10 +404,13 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         }
         if (target.inputPaused() && target.resumeInput(epoch,video.valid(epoch),fresh)) {
             inputRevision = revision;
-            paint();
+            boolean redraw = pauseHint.visible();
+            pauseHint.clear();
+            if (redraw) paint();
+            else quietResumes++;
         }
-        if (target.active() && (client.takeUnknownRelease() || unconfirmedEdit)) {
-            unconfirmedEdit = false;
+        if (target.active() && (client.takeUnknownRelease() || unconfirmedAction)) {
+            unconfirmedAction = false;
             editorInterrupted = gestureInterrupted = false;
             notice(UNCERTAIN);
         } else if (target.active() && (editorInterrupted || gestureInterrupted)) {
@@ -414,6 +424,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         if (closed) return;
         connectionChanged();
         long time = now();
+        if (target.inputPaused() && pauseHint.reveal(time,false)) paint();
         if (target.interrupted()) {
             if (time-stoppedAt >= 10_000) { host.endLive("网络中断已超过 10 秒，连接已结束。"); return; }
         } else if (waitSince > 0 && time-waitSince >= (target.count() > 0 ? 3000 : 10000)) {
@@ -449,7 +460,18 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     boolean remoteTouch(MotionEvent event) {
         int action = event.getActionMasked();
         boolean down = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN;
-        if (!touchAllowed() || overlaps(floating,event) || overlaps(handle,event)
+        if (!touchAllowed()) {
+            if (down && sheet == Sheet.NONE && target.ready() && target.live()) {
+                // The worker can close the gate between UI polls. Reject this
+                // DOWN even if a recovery receipt races connectionChanged().
+                gestureInterrupted = true;
+                connectionChanged();
+                if (target.inputPaused() && pauseHint.reveal(now(),true)) paint();
+            }
+            restorePan();
+            return false;
+        }
+        if (overlaps(floating,event) || overlaps(handle,event)
                 || (down && overlaps(banner,event)) || overlaps(keyBar,event)) {
             restorePan();
             return false;
@@ -674,9 +696,10 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
                 return;
             default: break;
         }
-        if (target.inputPaused()) {
-            TextView label = ui.label(editorInterrupted ? "控制已暂停，恢复后请重新点按输入框"
-                    : "控制已暂停，恢复后请重新落指",15,INK,false);
+        if (target.inputPaused() && pauseHint.visible()) {
+            String message = unconfirmedAction ? UNCERTAIN : editorInterrupted ? "控制已暂停，恢复后请重新点按输入框"
+                    : gestureInterrupted ? "控制已暂停，恢复后请重新落指" : "控制已暂停，正在等待网络恢复";
+            TextView label = ui.label(message,15,INK,false);
             ui.leading(label,R.drawable.ic_pause,21,AMBER);
             banner().addView(label);
         } else if (!target.live()) {
@@ -877,7 +900,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     private void gestures() {
         LinearLayout box = modal(640,0xa6070b11);
         ui.header(box,"手势指南",this::back);
-        if (target.inputPaused()) {
+        if (target.inputPaused() && pauseHint.visible()) {
             ui.detail(box,R.drawable.ic_pause,"控制已暂停","恢复后可重新操作，请先抬起所有手指。");
         } else ui.detail(box,R.drawable.ic_screen,"三指横滑",target.swipe()
                 ? "在所选屏幕上左右切换桌面。" : NO_SWIPE);

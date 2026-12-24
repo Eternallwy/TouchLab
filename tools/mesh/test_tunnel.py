@@ -4,9 +4,10 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from contextlib import asynccontextmanager
 
-from tunnel import BRIDGE, LOOP, local_origin, relay_address, relay_command, relay_keys, relay_video_budget
+from tunnel import BRIDGE, LOOP, local_origin, pad_check_command, relay_address, relay_command, relay_keys, relay_video_budget
 
 
 @asynccontextmanager
@@ -16,6 +17,15 @@ async def listener(handler):
 
 
 class HostRoute(unittest.IsolatedAsyncioTestCase):
+    def test_burst_opt_in_only_for_self_hosted_pad_checks(self):
+        for flag, enabled in [('1', True), ('0', False), ('yes', False)]:
+            with patch.dict('os.environ', TOUCHLAB_PAD_BURST=flag):
+                self.assertNotIn('--burst', pad_check_command(None))
+                self.assertEqual('--burst' in pad_check_command('ops@1.2.3.4'), enabled)
+        with patch.dict('os.environ', TOUCHLAB_PAD_BURST='6mbps'):
+            self.assertNotIn('--burst-6mbps', pad_check_command(None))
+            self.assertEqual(pad_check_command('ops@1.2.3.4')[-1], '--burst-6mbps')
+
     def test_video_budget_scoped_to_server(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = 'ops@1.2.3.4'

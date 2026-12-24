@@ -192,6 +192,16 @@ def relay_video_budget(target, port, profile=ROOT/'.build/mesh/relay-video-bps')
     return int(fields[1]) if int(fields[1]) <= 30_000_000 else None
 
 
+def pad_check_command(server):
+    # The trial child gets a clean environment. Forward the opt-in only
+    # for a self-hosted endpoint, with or without the optional UDP relay.
+    command=[sys.executable,'-B',ROOT/'tools/mesh/pad_network.py']
+    option={'1':'--burst','6mbps':'--burst-6mbps'}.get(os.environ.get('TOUCHLAB_PAD_BURST'))
+    if server and option:
+        command.append(option)
+    return command
+
+
 async def main(args):
     loop=asyncio.get_running_loop()
     current=asyncio.current_task()
@@ -218,9 +228,7 @@ async def main(args):
             raise RuntimeError('Pad route check needs --auto')
         from pad_sampler import PadSampler
         PadSampler().check()
-        command=[sys.executable,'-B',ROOT/'tools/mesh/pad_network.py']
-        if args.udp and os.environ.get('TOUCHLAB_PAD_BURST')=='1':
-            command.append('--burst')
+        command=pad_check_command(args.server)
     if args.redmi or args.stream:
         model=subprocess.check_output(['adb','-d','shell','getprop','ro.product.model'],text=True,timeout=6).strip()
         if model!=(args.redmi or args.stream):raise RuntimeError('USB hardware mismatch')

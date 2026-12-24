@@ -76,6 +76,7 @@ class PadSamplerTest(unittest.TestCase):
             "PAD_WIFI held=1",
             "PAD_SESSION frame=3 control=3 focus=4 edited=10 rejected=1 ime=4 imeMaxMs=307",
             "PAD_SESSION frame=3 control=3 focus=4 edited=10 rejected=1 ime=4 imeMaxMs=307 inputPauses=2 autoResume=0 earlyTarget=1",
+            "PAD_SESSION frame=3 control=3 focus=4 edited=10 rejected=1 ime=4 imeMaxMs=307 inputPauses=2 autoResume=0 earlyTarget=1 quietResumes=1",
             "三指采样 · 进度变化 27 次，边界未变 12 次，区间未变 4 次。",
             "三指发送 · 进度变化 20 次，重复保活 6 次。",
             "443 传输 · 屏幕报告 144 Hz，匀速预约累计 40 ms，最长 1000 微秒。",

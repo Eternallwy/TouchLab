@@ -520,14 +520,17 @@ def summarize(folder: Path) -> str:
     for row in session_rows:
         hit = re.fullmatch(rf"PAD_SESSION frame={_BYTES} control={_BYTES} focus={_BYTES} "
                            rf"edited={_BYTES} rejected={_BYTES} ime={_BYTES} imeMaxMs={_BYTES}"
-                           rf"(?: inputPauses={_BYTES} autoResume={_BYTES} earlyTarget={_BYTES})?", row)
+                           rf"(?: inputPauses={_BYTES} autoResume={_BYTES} earlyTarget={_BYTES}"
+                           rf"(?: quietResumes={_BYTES})?)?", row)
         if hit:
-            frames, controls, grants, edits, rejected, ime, latency, holds, resumes, early = hit.groups()
+            frames, controls, grants, edits, rejected, ime, latency, holds, resumes, early, quiet = hit.groups()
             lines.append(f"Pad 确认目标首帧 {frames} 次，完成放行 {controls} 次，编辑焦点 {grants} 次，"
                          f"输入法显示 {ime} 次，最慢 {latency} ms，编辑确认 {edits} 次，拒绝 {rejected} 次。")
             if holds is not None:
                 lines.append(f"Pad 暂停输入 {holds} 次，自动请求新画面 {resumes} 次，"
                              f"提前收到新画面通知并跳过恢复请求 {early} 次。")
+            if quiet is not None:
+                lines.append(f"Pad 空闲时未弹出暂停提示即恢复 {quiet} 次。")
             break
     for source, rows, prefix in (
         ("Mac", reversed(log), r"[0-9]+(?:\.[0-9]+)? TL_PHASE mac-route"),

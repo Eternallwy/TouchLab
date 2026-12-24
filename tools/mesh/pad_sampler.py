@@ -70,7 +70,7 @@ _METRICS = re.compile("|".join((
     "PAD_ROUTE(?: #){6}",
     "PAD_WIFI held=[01]",
     "PAD_SESSION frame=# control=# focus=# edited=# rejected=# ime=# imeMaxMs=#"
-    "(?: inputPauses=# autoResume=# earlyTarget=#)?",
+    "(?: inputPauses=# autoResume=# earlyTarget=#(?: quietResumes=#)?)?",
     "三指采样 · 进度变化 # 次，边界未变 # 次，区间未变 # 次。",
     "三指发送 · 进度变化 # 次，重复保活 # 次。",
     "PAD_P2P(?: #){5} [012]",

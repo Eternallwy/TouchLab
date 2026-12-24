@@ -11,12 +11,14 @@ DRAIN = 1.5
 
 
 class Lane:
-    def __init__(self, sock, client, video, start):
+    def __init__(self, sock, client, video, start, *, loaded=False):
         self.sock, self.client = sock, client
         self.sock.setblocking(False)
         self.source = None
         self.size = 1188 if video else 68
-        self.copies = 2 if video else 1
+        # 32 markers/s × 20 independent 1188-byte replies ≈ 6.08 Mbps.
+        # Keep the upstream markers and the control lane identical.
+        self.copies = (20 if loaded else 2) if video else 1
         self.requests = {}
         self.arrived = set()
         self.responses = {}
@@ -107,12 +109,12 @@ class Lane:
               f' fresh_gap_ms={round(1000*max(self.fresh_gap,self.stop-self.fresh_last))}', flush=True)
 
 
-def burst(sockets, clients):
+def burst(sockets, clients, *, loaded=False):
     # Let the two shell pipes start before the first pair of markers.
     time.sleep(.25)
     start = due = time.monotonic()
     stop = start + DURATION
-    lanes = [Lane(sockets[i], clients[i], i == 1, start) for i in range(2)]
+    lanes = [Lane(sockets[i], clients[i], i == 1, start, loaded=loaded) for i in range(2)]
     inputs = [fd for lane in lanes for fd in (lane.sock, lane.client.stdout)]
     while True:
         now = time.monotonic()

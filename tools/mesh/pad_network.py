@@ -185,9 +185,11 @@ def sample(sockets, clients):
         print(f'RETRIES control={control.retries} video={video.retries}', flush=True)
 
 
-def run(settings, burst=False):
-    if burst and (len(settings)!=7 or settings[-1]!='udp'):
-        raise SystemExit('burst requires a UDP automatic TLS trial')
+def run(settings, burst=False, *, loaded=False):
+    if loaded and not burst:
+        raise SystemExit('video load requires a burst trial')
+    if burst and (len(settings)!=7 or settings[-1] not in ('ip','udp')):
+        raise SystemExit('burst requires a self-hosted automatic TLS trial')
     if len(settings)!=7 or settings[0]!='wan-auto' or (settings[1]!='443' and settings[6] not in ('ip','udp')):
         raise SystemExit('requires an automatic TLS trial')
     with ExitStack() as stack:
@@ -225,7 +227,7 @@ def run(settings, burst=False):
             from pad_burst import burst as pressure_test
             for client in clients:
                 os.set_blocking(client.stdin.fileno(), False)
-            pressure_test(sockets, clients)
+            pressure_test(sockets, clients, loaded=loaded)
         else:
             sample(sockets, clients)
         for side,node in [('MAC',mac),('PAD',pad)]:
@@ -243,7 +245,8 @@ def run(settings, burst=False):
 
 
 if __name__=='__main__':
-    if sys.argv[1:] not in ([], ['--burst']):
+    if sys.argv[1:] not in ([], ['--burst'], ['--burst-6mbps']):
         raise SystemExit('unexpected Pad routing test option')
     run(Path(os.environ['TOUCHLAB_MESH_FILE']).read_text().split(),
-        bool(sys.argv[1:]) or os.environ.get('TOUCHLAB_PAD_BURST')=='1')
+        bool(sys.argv[1:]) or os.environ.get('TOUCHLAB_PAD_BURST')=='1',
+        loaded=sys.argv[1:]==['--burst-6mbps'])

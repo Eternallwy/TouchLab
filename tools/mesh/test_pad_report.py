@@ -446,6 +446,9 @@ class PadReportTests(unittest.TestCase):
             return summarize(self.root)
         self.assertIn("编辑确认 10 次", report(""))
         self.assertNotIn("Pad 暂停输入", report(""))
+        self.assertNotIn("空闲时未弹出", report(extra))
+        self.assertIn("空闲时未弹出暂停提示即恢复 1 次", report(extra+" quietResumes=1"))
+        self.assertNotIn("空闲时未弹出", report(extra+" quietResumes=1 hidden"))
         self.assertIn("Pad 暂停输入 2 次，自动请求新画面 0 次，提前收到新画面通知并跳过恢复请求 1 次", report(extra))
         for tail in (" secret", "234567890123", "１"):
             self.assertNotIn("Pad 暂停输入", report(extra+tail))
