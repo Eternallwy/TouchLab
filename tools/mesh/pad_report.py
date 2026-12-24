@@ -485,6 +485,7 @@ def summarize(folder: Path) -> str:
         for phase, label in (("session-target", "目标画面"), ("session-rendered", "渲染回执"),
                              ("session-ready", "操作状态确认"), ("session-swipe-started", "开始观察三指切换"),
                              ("session-swipe-ok", "确认仅目标屏切换"),
+                             ("session-swipe-up", "提交三指上滑"), ("session-swipe-down", "提交三指下滑"),
                              ("session-swipe-disabled", "停用三指切换")):
             lines.append(f"Mac 记录到{label} {phases[phase]} 次。")
         lines.append(f"Mac 记录到启动采集 {phases['capture-started']} 次，"

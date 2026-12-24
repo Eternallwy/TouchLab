@@ -65,8 +65,9 @@ public final class ProductProbe {
             s.connect(invite.peer, 2000);
             s.setSoTimeout(3000);
             exchange(cipher, s, "{\"t\":\"hi\",\"n\":1}", "\"epoch\":18");
-            byte[] action = new LiveWire(invite).seal(new LiveWire.Frame(
-                    LiveWire.ACTIVE, 1, false, 11, 12, 10, 8, 30000, null, 18));
+            LiveWire wire = new LiveWire(invite);
+            byte[] action = wire.seal(new LiveWire.Frame(
+                    LiveWire.ACTIVE, LiveClient.HORIZONTAL, false, 11, 12, 10, 8, 30000, null, 18));
             udp.send(new DatagramPacket(action, action.length, invite.peer));
             exchange(cipher, s, "{\"t\":\"edit\",\"seq\":1,\"op\":\"insert\",\"n\":2,\"epoch\":18,\"text\":\"北京🇨🇳\"}",
                     "\"ok\":true");
@@ -74,6 +75,13 @@ public final class ProductProbe {
             exchange(cipher, s, "{\"t\":\"resume\",\"id\":1,\"epoch\":18,\"n\":3}", "\"epoch\":19");
             exchange(cipher, s, "{\"t\":\"resume\",\"id\":1,\"epoch\":18,\"n\":4}", "\"t\":\"ping\"");
             exchange(cipher, s, "{\"t\":\"frame\",\"id\":1,\"epoch\":19,\"frame\":3,\"n\":5}", "\"swipe\":true");
+            // Android y decreases on an upward swipe. Both strokes use the new display epoch.
+            int sequence = 13, stroke = 9;
+            for (int position : new int[] {-70000, 70000}) {
+                byte[] vertical = wire.seal(new LiveWire.Frame(
+                        LiveWire.ACTIVE, LiveClient.VERTICAL, false, 11, sequence++, 10, stroke++, position, null, 19));
+                udp.send(new DatagramPacket(vertical, vertical.length, invite.peer));
+            }
         }
         controlGap(pairing);
     }

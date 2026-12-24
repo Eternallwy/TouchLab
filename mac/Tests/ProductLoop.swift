@@ -54,7 +54,9 @@ struct ProductLoop {
         var udp: LiveSocket!
         var lan: ProductLAN!
         var edited = false
-        var directed = false
+        var expectedSwipes: [UInt32:(axis:UInt8,position:Int32,epoch:UInt32)] = [
+            8:(1,30_000,18), 9:(2,-70_000,19), 10:(2,70_000,19)
+        ]
         var gate = ProductGate()
         var ignoredDuplicate = false
         var enabled = false
@@ -63,7 +65,10 @@ struct ProductLoop {
             udp.read { peer,data in
                 guard let packet = LivePacket.fromClient(data,key:secret) else { return }
                 if packet.client == 11 {
-                    directed = packet.kind == .active && packet.swipeEpoch == 18
+                    guard let expected = expectedSwipes[packet.stroke], packet.kind == .active,
+                          packet.axis == expected.axis, packet.vertical == (expected.axis == 2),
+                          packet.position == expected.position, packet.swipeEpoch == expected.epoch else { return }
+                    expectedSwipes.removeValue(forKey:packet.stroke)
                 } else if let reply = gap.answer(packet), let bytes = try? reply.encrypted(secret) {
                     udp.write(bytes,to:peer)
                 }
@@ -116,13 +121,13 @@ struct ProductLoop {
             if !java.isRunning { break }
         }
         if java.isRunning { java.terminate(); throw LabFailure("TLP1 timeout") }
-        guard java.terminationStatus == 0, edited, directed, ignoredDuplicate, enabled, gap.tapped else {
+        guard java.terminationStatus == 0, edited, expectedSwipes.isEmpty, ignoredDuplicate, enabled, gap.tapped else {
             throw LabFailure("TLP1 mismatch")
         }
         lan.stop()
         udp.stop()
         print("TLP1 Swift ↔ Java · LAN 有序流、中文与 emoji、独立三指 UDP、忽略过期恢复请求通过")
         print("TLP1 Swift ↔ Java · 762 ms 控制丢包后同代恢复、首个新点按通过")
-        print("TLP1 Swift ↔ Java · 首帧放行即允许直接横滑通过")
+        print("TLP1 Swift ↔ Java · 首帧放行、横滑与上下滑的轴向、进度及屏幕代次通过")
     }
 }

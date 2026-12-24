@@ -435,6 +435,9 @@ final class LiveReceiver: ObservableObject {
                 guard let bounds = self.video.inputBounds(for:self.video.epoch,at:self.now),
                       session.tablet(step,p,vertical:v,target:bounds) else { return false }
             } else if !session.tablet(step,p,vertical:v) { return false }
+            if self.productMode && session.direct && v && step == .end {
+                self.mesh?.phase(p < 0 ? .swipeUp : .swipeDown)
+            }
             // Warm the approved display on an accepted horizontal begin.
             // The first position still bypasses coalescing.
             if step == .begin, receipt != nil, !v, session.direct, session.live {

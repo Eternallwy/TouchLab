@@ -430,10 +430,13 @@ class PadReportTests(unittest.TestCase):
                    "3 TL_PHASE session-control-held\n3.4 TL_PHASE session-control-restored\n"
                    "4 TL_PHASE session-rejected\n5 TL_PHASE session-control-held\n"
                    "6 TL_PHASE session-control-restored private_key\n7 TL_PHASE video-paused\n"
-                   "8 TL_PHASE session-swipe-started\n9 TL_PHASE session-swipe-started extra\n")
+                   "8 TL_PHASE session-swipe-started\n9 TL_PHASE session-swipe-started extra\n"
+                   "10 TL_PHASE session-swipe-up\n11 TL_PHASE session-swipe-down extra\n")
         report = summarize(self.root)
         self.assertIn("开始观察三指切换 1 次", report)
         self.assertIn("确认仅目标屏切换 0 次", report)
+        self.assertIn("提交三指上滑 1 次", report)
+        self.assertIn("提交三指下滑 0 次", report)
         self.assertIn("暂停输入 2 次，沿用原画面恢复控制 1 次", report)
         self.assertIn("启动采集 1 次，暂停视频 1 次，拒绝编辑 1 次", report)
         self.assertNotIn("private_key", report)

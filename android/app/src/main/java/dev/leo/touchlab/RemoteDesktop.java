@@ -910,7 +910,9 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         ui.detail(box,R.drawable.ic_cursor,"单指轻点","点按目标。点中支持的普通输入框可调出键盘。");
         ui.detail(box,R.drawable.ic_touch,"长按拖动","按住后移动，抬起手指即可松开。");
         ui.detail(box,R.drawable.ic_touch,"双指滑动","上下滚动页面，双指捏合可缩放内容。");
-        ui.detail(box,R.drawable.ic_mac,"三指竖滑","仅 Mac 单屏时可用。上滑看所有桌面，下滑查看当前应用窗口。");
+        ui.detail(box,R.drawable.ic_mac,"三指竖滑",target.swipe()
+                ? "上滑打开调度中心，下滑查看当前应用窗口。多屏时系统总览可能同时出现在各屏。"
+                : "多屏时需在 Mac 开启独立空间并授权控制全部显示器。");
         ui.line(box);
         ui.place(box,ui.label("从画面中间起手，避免触发系统边缘手势。",14,MUTED,false),AUTO,AUTO,16);
     }

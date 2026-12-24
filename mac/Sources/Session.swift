@@ -247,7 +247,7 @@ final class Session: ObservableObject {
         lastEvent = output.progress
         meter.reading = MotionReading(fraction:phase.terminal ? 0 : p, frames:frames+1, label:output.step.name)
         if phase.terminal {
-            if live, let swipeBounds { Self.swipeChecks.complete(swipeBounds) }
+            if live, !axis, let swipeBounds { Self.swipeChecks.complete(swipeBounds) }
             let elapsed = Int((clock-started)*1000)
             let cost = String(format:"%.2f",slowestEvent*1000)
             let reason = (finish ?? .playback).rawValue
@@ -514,6 +514,8 @@ enum SwipeObservation: Equatable {
 // Compare only our empty panels' Space membership. A cancelled swipe or a
 // desktop boundary can leave every screen unchanged. Neither blocks a retry.
 struct SwipeRoute {
+    enum Handling { case denied, direct, observeSpaces }
+
     let target: CGDirectDisplayID
     let approved: Set<CGDirectDisplayID>
     private(set) var disabled = false
@@ -523,10 +525,14 @@ struct SwipeRoute {
         self.approved = Set(approved)
     }
 
-    func permits(_ connected: [CGDirectDisplayID], separate: Bool, vertical: Bool) -> Bool {
+    func handling(_ connected: [CGDirectDisplayID], separate: Bool, vertical: Bool) -> Handling {
         guard !disabled, approved.contains(target), Set(connected) == approved,
-              connected.count == approved.count else { return false }
-        return connected.count == 1 || (separate && !vertical)
+              connected.count == approved.count else { return .denied }
+        if connected.count == 1 { return .direct }
+        guard separate else { return .denied }
+        // Mission Control and App Exposé are system views. Their animation
+        // cannot tell us which display changed Spaces during a horizontal swipe.
+        return vertical ? .direct : .observeSpaces
     }
 
     mutating func observe(_ changed: [CGDirectDisplayID]) -> SwipeObservation {
@@ -582,15 +588,27 @@ private final class DisplaySwipeChecks {
         onObservation = observe
     }
 
-    func allows(_ bounds: CGRect, vertical: Bool = false) -> Bool {
+    private func handling(_ bounds: CGRect, vertical: Bool) -> SwipeRoute.Handling {
         guard let route, !blocked.contains(route.target), displays() == layout,
-              layout.contains(where:{ $0.id == route.target && $0.bounds == bounds }) else { return false }
-        return route.permits(layout.map(\.id),separate:NSScreen.screensHaveSeparateSpaces,vertical:vertical)
+              layout.contains(where:{ $0.id == route.target && $0.bounds == bounds }) else { return .denied }
+        return route.handling(layout.map(\.id),separate:NSScreen.screensHaveSeparateSpaces,vertical:vertical)
+    }
+
+    func allows(_ bounds: CGRect) -> Bool {
+        handling(bounds,vertical:false) != .denied
     }
 
     func begin(_ bounds: CGRect, vertical: Bool) -> Bool {
-        guard allows(bounds,vertical:vertical) else { return false }
-        if layout.count == 1 { return true }
+        switch handling(bounds,vertical:vertical) {
+        case .denied: return false
+        case .direct:
+            // Finish a preceding horizontal observation before a vertical
+            // gesture can move its markers. Keep a detected mismatch blocked.
+            guard !markers.isEmpty else { return true }
+            evaluate(final:true)
+            return handling(bounds,vertical:vertical) == .direct
+        case .observeSpaces: break
+        }
         deadline?.cancel()
         deadline = nil
         if !markers.isEmpty {
