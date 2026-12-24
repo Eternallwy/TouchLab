@@ -261,6 +261,20 @@ public final class ProductTest {
         assert state.resumeInput(3,true,true) && state.active() && !state.swipe();
     }
 
+    private static void keyboardRetry() {
+        long now = 1000, due = now + ImeCommit.ShowRetry.DELAY_MS;
+        ImeCommit.ShowRetry unseen = new ImeCommit.ShowRetry(now,true);
+        assert unseen.take(due,true) && !unseen.take(due+1,true);
+        ImeCommit.ShowRetry dismissed = new ImeCommit.ShowRetry(now,true);
+        dismissed.cancel();
+        assert !dismissed.take(due,true);
+        ImeCommit.ShowRetry invalid = new ImeCommit.ShowRetry(now,true);
+        assert !invalid.take(due,false) && !invalid.take(due+1,true);
+        assert !new ImeCommit.ShowRetry(now,true).take(due-1,true);
+        assert !new ImeCommit.ShowRetry(now,true).take(now+800,true);
+        assert !new ImeCommit.ShowRetry(now,false).take(due,true);
+    }
+
     private static void editor() {
         StringBuilder seen = new StringBuilder();
         ImeCommit.Sink sink = new ImeCommit.Sink() {
@@ -398,6 +412,7 @@ public final class ProductTest {
         inputPause();
         pauseHints();
         automaticSwipe();
+        keyboardRetry();
         editor();
         udp();
         helper();

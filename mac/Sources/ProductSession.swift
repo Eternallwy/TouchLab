@@ -105,6 +105,16 @@ final class ProductSession: ObservableObject {
     private func notice(_ text: String) { send("notice",["message":text]) }
 
     private func wireFocus() {
+        focus.onMiss = { [weak self] miss in
+            guard let mesh = self?.mesh else { return }
+            switch miss {
+            case .window: mesh.phase(.focusWindow)
+            case .hit: mesh.phase(.focusHit)
+            case .capability: mesh.phase(.focusCapability)
+            case .validation: mesh.phase(.focusValidation)
+            case .elapsed: mesh.phase(.focusElapsed)
+            }
+        }
         focus.allowed = { [weak self] epoch in
             guard let self, self.canInput(epoch), Session.tabletDesktopAvailable() else { return false }
             return AXIsProcessTrusted()

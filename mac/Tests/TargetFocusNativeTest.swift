@@ -36,11 +36,11 @@ private final class LocalField: TargetBackend, TargetEditor, @unchecked Sendable
 @main @MainActor
 struct TargetFocusNativeTest {
     private static func allows(_ obj: NSAccessibilityProtocol) -> Bool {
-        TargetEditorRules.accepts(role:obj.accessibilityRole()?.rawValue ?? "",
+        TargetEditorRules.route(role:obj.accessibilityRole()?.rawValue ?? "",
             subrole:obj.accessibilitySubrole()?.rawValue,
             enabled:obj.isAccessibilityEnabled(),protected:obj.isAccessibilityProtectedContent(),
             textWritable:obj.isAccessibilitySelectorAllowed(#selector(NSView.setAccessibilitySelectedText(_:))),
-            rangeWritable:obj.isAccessibilitySelectorAllowed(#selector(NSView.setAccessibilitySelectedTextRange(_:))))
+            rangeWritable:obj.isAccessibilitySelectorAllowed(#selector(NSView.setAccessibilitySelectedTextRange(_:)))) != nil
     }
 
     private static func makeWindow() -> NSWindow {

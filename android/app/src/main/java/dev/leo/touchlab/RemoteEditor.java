@@ -15,12 +15,14 @@ import android.view.inputmethod.InputConnectionWrapper;
 import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.TextAttribute;
 import android.widget.EditText;
+import java.util.function.BooleanSupplier;
 
 /** Ephemeral editor for one verified target. There is no remote document copy. */
 final class RemoteEditor extends EditText {
     private final ImeCommit commit;
     private final ImeCommit.Sink sink;
     private boolean attached = true;
+    private ImeCommit.ShowRetry showRetry;
     private int connection;
     private final Runnable forgetEcho = () -> commitForget();
     private void commitForget() { commit.forget(); }
@@ -46,19 +48,40 @@ final class RemoteEditor extends EditText {
         setTextSize(16);
         setFocusableInTouchMode(true);
         setContentDescription("向 Mac 输入");
+        setOnFocusChangeListener((v,focused) -> { if (!focused) cancelShowRetry(); });
     }
 
-    void show() {
+    private boolean canShow(BooleanSupplier current) {
+        return attached && hasFocus() && hasWindowFocus() && isAttachedToWindow()
+                && isShown() && current.getAsBoolean();
+    }
+
+    void show(boolean automatic,BooleanSupplier current) {
+        showRetry = new ImeCommit.ShowRetry(SystemClock.elapsedRealtime(),automatic);
         requestFocus();
         post(() -> {
-            if (attached && hasFocus() && isAttachedToWindow())
+            if (canShow(current))
                 getContext().getSystemService(InputMethodManager.class).showSoftInput(this,0);
         });
+        if (automatic) postDelayed(() -> {
+            if (showRetry.take(SystemClock.elapsedRealtime(),canShow(current)))
+                getContext().getSystemService(InputMethodManager.class).showSoftInput(this,0);
+        },ImeCommit.ShowRetry.DELAY_MS);
+    }
+
+    void cancelShowRetry() {
+        if (showRetry != null) showRetry.cancel();
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        cancelShowRetry();
+        super.onDetachedFromWindow();
     }
 
     void revoke() {
         if (!attached) return;
         attached = false;
+        cancelShowRetry();
         ++connection;
         commit.revoke();
         removeCallbacks(forgetEcho);
@@ -81,6 +104,7 @@ final class RemoteEditor extends EditText {
 
     @Override public boolean onTextContextMenuItem(int id) { return false; }
     @Override public boolean onKeyPreIme(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_BACK) cancelShowRetry();
         if (attached && keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
             sink.dismiss();
             return true;

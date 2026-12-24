@@ -71,6 +71,8 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         addView(chrome,new LayoutParams(FILL,FILL));
         if (Build.VERSION.SDK_INT >= 30) {
             setOnApplyWindowInsetsListener((v,insets) -> {
+                // Floating keyboards can be visible without a bottom inset.
+                if (editor != null && insets.isVisible(WindowInsets.Type.ime())) editor.cancelShowRetry();
                 updateInsets(insets.getInsets(WindowInsets.Type.ime()).bottom);
                 return insets;
             });
@@ -575,7 +577,9 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         paint();
         positionEditor();
         requestApplyInsets();
-        editor.show();
+        RemoteEditor current = editor;
+        current.show(!reopening,() -> editor == current && link.desktop == this
+                && target.matches(epoch,focus) && target.tap() == client.lastTap() && touchAllowed());
     }
 
     private void hideEditor(boolean holdPan) {
@@ -607,6 +611,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         imeBottom = bottom;
         if (editor == null) return;
         if (bottom > 0 && !imeSeen) {
+            editor.cancelShowRetry();
             imeSeen = true;
             if (!reopening) {
                 visibleImes++;

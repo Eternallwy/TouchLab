@@ -1,4 +1,6 @@
 import Foundation
+import ApplicationServices
+import Carbon.HIToolbox
 
 // No AX permissions, UI, input posting, screen snapshots or field contents.
 private final class StubEditor: TargetEditor, TargetBackend, @unchecked Sendable {
@@ -6,13 +8,20 @@ private final class StubEditor: TargetEditor, TargetBackend, @unchecked Sendable
     let multiline = true
     private let lock = NSLock()
     private var active = true
+    private var missing = 0
     private var operations = [TargetFocus.Edit]()
 
     var saved: [TargetFocus.Edit] { lock.withLock { operations } }
     func disable() { lock.withLock { active = false } }
+    func delayFocus() { lock.withLock { missing = 2 } }
     func activate(_ bounds: CGRect, permit: () -> Bool) -> Bool { permit() }
     func editor(at point: CGPoint, in bounds: CGRect) -> TargetEditor? {
-        rect.contains(point) && valid() ? self : nil
+        let early = lock.withLock {
+            guard missing > 0 else { return false }
+            missing -= 1
+            return true
+        }
+        return !early && rect.contains(point) && valid() ? self : nil
     }
     func valid() -> Bool { lock.withLock { active } }
     func apply(_ op: TargetFocus.Edit, permit: () -> Bool) -> Bool {
@@ -24,6 +33,35 @@ private final class StubEditor: TargetEditor, TargetBackend, @unchecked Sendable
 
 @main
 struct TargetFocusTest {
+    private static func compatibility() {
+        typealias Rules = TargetEditorRules
+        func route(_ app: Rules.App, _ role: String = kAXTextAreaRole, enabled: Bool? = true,
+                   sub: String? = nil, protected: Bool = false, readOnly: Bool = false,
+                   text: Bool = false, range: Bool = true, value: Bool = true,
+                   selection: Bool = true, focused: Bool = true) -> Rules.Route? {
+            Rules.route(role:role,subrole:sub,enabled:enabled,protected:protected,
+                        textWritable:text,rangeWritable:range,app:app,focused:focused,
+                        valueWritable:value,selection:selection,readOnly:readOnly)
+        }
+        precondition(route(.wechat) == .application && route(.iterm,enabled:nil) == .application)
+        precondition(route(.iterm,enabled:false) == nil && route(.standard) == nil)
+        precondition(route(.browser,kAXTextFieldRole,sub:kAXSearchFieldSubrole,text:true) == .selection)
+        precondition(route(.browser,kAXComboBoxRole) == .application)
+        precondition(route(.standard,text:true,range:false,selection:false) == .multilineSelection)
+        for app in [Rules.App.browser,.wechat,.iterm] {
+            precondition(route(app,kAXStaticTextRole) == nil && route(app,"AXWebArea") == nil)
+            precondition(route(app,kAXTextFieldRole,sub:kAXSecureTextFieldSubrole,text:true) == nil)
+            precondition(route(app,protected:true) == nil && route(app,readOnly:true,text:true) == nil)
+            precondition(route(app,range:false) == nil && route(app,value:false) == nil)
+            precondition(route(app,selection:false) == nil && route(app,focused:false) == nil)
+        }
+        let pair = TargetKey.events(.insert("中文👩‍💻e\u{301}"),source:nil)!
+        precondition(pair.0.type == .keyDown && pair.1.type == .keyUp && pair.0.flags.isEmpty)
+        precondition(TargetKey.events(.backspace,source:nil)?.0.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Delete))
+        precondition(TargetKey.events(.newline,source:nil) == nil && TargetKey.events(.insert("text\n"),source:nil) == nil)
+        print("PASS   网页和自绘焦点、定向文字事件预演、单行限制、密码及只读拒绝")
+    }
+
     @MainActor
     static func wait(_ ready: () -> Bool) async {
         let deadline = DispatchTime.now() + 3
@@ -35,6 +73,7 @@ struct TargetFocusTest {
 
     @MainActor
     static func main() async {
+        compatibility()
         let box = CGRect(x:-1600,y:-180,width:1600,height:1000)
         let click = CGPoint(x:-1000,y:-70)
         let backend = StubEditor()
@@ -108,6 +147,7 @@ struct TargetFocusTest {
         print("PASS   换屏撤销在途编辑、控制到期、控件失焦、拒绝无法验证的输入框")
 
         let editor = StubEditor()
+        editor.delayFocus()
         let held = TargetFocus(backend:editor)
         held.allowed = { $0 == 1 }
         held.onGrant = { grant = $0 }

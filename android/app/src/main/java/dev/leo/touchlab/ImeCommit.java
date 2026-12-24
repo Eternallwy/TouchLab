@@ -4,6 +4,28 @@ import java.nio.charset.StandardCharsets;
 
 /** Per-editor commit boundary. Composition and candidates never enter the transport. */
 final class ImeCommit {
+    // One automatic request per new editor may race input connection setup.
+    // Visibility or dismissal permanently ends the retry for this editor.
+    static final class ShowRetry {
+        static final long DELAY_MS = 450;
+        private final long started;
+        private boolean pending;
+
+        ShowRetry(long now,boolean automatic) {
+            started = now;
+            pending = automatic;
+        }
+
+        void cancel() { pending = false; }
+
+        boolean take(long now,boolean current) {
+            long elapsed = now-started;
+            boolean retry = pending && current && elapsed >= DELAY_MS && elapsed < 800;
+            cancel();
+            return retry;
+        }
+    }
+
     interface Sink {
         void edit(String operation, String text);
         void invalid();

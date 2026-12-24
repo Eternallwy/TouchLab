@@ -39,6 +39,11 @@ private func superviseTrial() {
     @NSApplicationDelegateAdaptor(HostLifetime.self) private var lifetime
 
     init() {
+        if CommandLine.arguments.dropFirst().elementsEqual(["--editor-check"]) {
+            _ = NSApplication.shared
+            EditorCheck.run()
+            exit(0)
+        }
         // Launch with open -n -g --stdout ... --args --screen-preflight to check
         // the installed app's identity without a window, a prompt, or any stream.
         if CommandLine.arguments.dropFirst().elementsEqual(["--desktop-preflight"]) {

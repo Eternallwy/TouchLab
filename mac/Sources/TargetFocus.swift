@@ -20,18 +20,52 @@ protocol TargetBackend: AnyObject, Sendable {
 // read-only modes. Only the former has a writable AXSelectedText. Check the
 // focused element's actual editing capabilities, not just AXEnabled.
 enum TargetEditorRules {
-    static func accepts(role: String, subrole: String?, enabled: Bool, protected: Bool,
-                        textWritable: Bool, rangeWritable: Bool) -> Bool {
-        guard !protected, textWritable, rangeWritable else { return false }
-        if let subrole, subrole != kAXUnknownSubrole {
-            guard role == kAXTextFieldRole, subrole == kAXSearchFieldSubrole else { return false }
+    enum App {
+        case standard, browser, wechat, iterm
+        init(_ id: String?) {
+            switch id {
+            case "com.tencent.xinWeChat": self = .wechat
+            case "com.googlecode.iterm2": self = .iterm
+            case "com.google.Chrome", "com.apple.Safari", "com.microsoft.edgemac": self = .browser
+            default: self = .standard
+            }
         }
-        return role == kAXTextAreaRole || (role == kAXTextFieldRole && enabled)
+    }
+
+    enum Route: Equatable {
+        case selection, multilineSelection, application
+    }
+
+    static func route(role: String, subrole: String?, enabled: Bool?, protected: Bool,
+                      textWritable: Bool, rangeWritable: Bool, app: App = .standard,
+                      focused: Bool = false, valueWritable: Bool = false,
+                      selection: Bool = false, readOnly: Bool = false) -> Route? {
+        guard !protected, !readOnly else { return nil }
+        if let subrole, subrole != kAXUnknownSubrole {
+            guard role == kAXTextFieldRole, subrole == kAXSearchFieldSubrole else { return nil }
+        }
+        let area = role == kAXTextAreaRole
+        guard area || role == kAXTextFieldRole || role == kAXComboBoxRole else { return nil }
+        if textWritable && app != .iterm {
+            guard area || enabled == true else { return nil }
+            return area ? .multilineSelection : .selection
+        }
+        // A selectable label or terminal transcript alone is not sufficient.
+        // Do not replace AXValue: it could overwrite the entire document.
+        guard focused, valueWritable, rangeWritable, selection else { return nil }
+        switch app {
+        case .iterm where area && enabled != false,
+             .wechat where area && enabled == true,
+             .browser where enabled == true:
+            return .application
+        default: return nil
+        }
     }
 }
 
 @MainActor
 final class TargetFocus {
+    enum Miss { case window, hit, capability, validation, elapsed }
     struct Grant {
         let epoch, tapID, focusID: UInt32
         let rect: CGRect
@@ -62,6 +96,7 @@ final class TargetFocus {
 
     var allowed: (UInt32) -> Bool = { _ in false }
     var onGrant: ((Grant) -> Void)?
+    var onMiss: ((Miss) -> Void)?
     var onRevoke: ((UInt32,UInt32,UInt32) -> Void)?
     var onActivation: ((UInt32,Bool) -> Void)?
     private let queue = DispatchQueue(label:"dev.leo.touchlab.target-ax",qos:.userInitiated)
@@ -137,21 +172,25 @@ final class TargetFocus {
             return
         }
         tap = tapID
-        let r = revision, check = permit(until:now+0.28)
+        let r = revision, check = permit(until:now+0.55)
+        let activity = backend is AXTargetBackend ? AXTargetEditor.localActivity : nil
         // The click is already posted. Let the destination make its field the
-        // first responder. A new tap invalidates both attempts, even in one app.
+        // first responder. Web content can publish its AX focus a few turns later.
         queue.asyncAfter(deadline:.now()+0.028) { [weak self,backend,bounds] in
             var candidate: TargetEditor?
-            if check() { candidate = backend.editor(at:point,in:bounds) }
-            if candidate == nil && check() {
-                Thread.sleep(forTimeInterval:0.045)
-                if check() { candidate = backend.editor(at:point,in:bounds) }
+            for delay in [0.0,0.045,0.095] {
+                if delay > 0 { Thread.sleep(forTimeInterval:delay) }
+                guard check(), activity == nil || activity == AXTargetEditor.localActivity else { break }
+                candidate = backend.editor(at:point,in:bounds)
+                if candidate != nil { break }
             }
-            let accepted = check() ? candidate : nil
+            let accepted = check() && (activity == nil || activity == AXTargetEditor.localActivity) ? candidate : nil
+            let miss: Miss = candidate == nil ? ((backend as? AXTargetBackend)?.miss ?? .validation) : .elapsed
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.revision == r else { return }
                 guard let accepted, self.allowed(epoch),
                       let rect = Self.normalized(accepted.rect,in:bounds) else {
+                    self.onMiss?(miss)
                     self.revoke()
                     return
                 }
@@ -237,7 +276,7 @@ final class TargetFocus {
 
 // AX metadata only. Never ask for AXValue, AXSelectedText, window titles,
 // clipboard contents or a string around the cursor.
-private enum AXTarget {
+enum AXTarget {
     static func attr(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         var result: CFTypeRef?
         return AXUIElementCopyAttributeValue(element,name as CFString,&result) == .success ? result : nil
@@ -289,8 +328,9 @@ private enum AXTarget {
         attr(object,kAXRoleAttribute) as? String
     }
 
-    static func editorRole(_ object: AXUIElement) -> String? {
-        guard let role = role(object), role == kAXTextFieldRole || role == kAXTextAreaRole else { return nil }
+    static func editorRoute(_ object: AXUIElement, app: TargetEditorRules.App) -> TargetEditorRules.Route? {
+        guard let role = role(object),
+              role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole else { return nil }
         var sub: CFTypeRef?
         switch AXUIElementCopyAttributeValue(object,kAXSubroleAttribute as CFString,&sub) {
         case .success:
@@ -305,12 +345,16 @@ private enum AXTarget {
         case .noValue, .attributeUnsupported: break
         default: return nil
         }
-        let ok = TargetEditorRules.accepts(role:role,subrole:sub as? String,
-            enabled:attr(object,kAXEnabledAttribute) as? Bool == true,
+        let writableText = writable(object,kAXSelectedTextAttribute)
+        let needsKeys = !writableText || app == .iterm
+        return TargetEditorRules.route(role:role,subrole:sub as? String,
+            enabled:attr(object,kAXEnabledAttribute) as? Bool,
             protected:protected as? Bool == true,
-            textWritable:writable(object,kAXSelectedTextAttribute),
-            rangeWritable:writable(object,kAXSelectedTextRangeAttribute))
-        return ok ? role : nil
+            textWritable:writableText,rangeWritable:needsKeys && writable(object,kAXSelectedTextRangeAttribute),
+            app:app,focused:needsKeys && attr(object,kAXFocusedAttribute) as? Bool == true,
+            valueWritable:needsKeys && writable(object,kAXValueAttribute),
+            selection:needsKeys && range(attr(object,kAXSelectedTextRangeAttribute)) != nil,
+            readOnly:attr(object,"AXReadOnly") as? Bool == true || attr(object,"AXEditable") as? Bool == false)
     }
 
     static func active(_ app: AXUIElement, window: AXUIElement, in bounds: CGRect) -> Bool {
@@ -323,6 +367,10 @@ private enum AXTarget {
     // Child static labels may be returned by a hit-test. Do not jump to a
     // different input through an ancestor, even when both share a window.
     static func matches(_ hit: AXUIElement, _ editor: AXUIElement) -> Bool {
+        // Some web controls report their wrapping group as the hit. Only
+        // accept the immediate parent when the click is inside the field.
+        if role(hit) == kAXGroupRole, let parent = node(editor,kAXParentAttribute),
+           CFEqual(parent,hit) { return true }
         var current = hit
         for _ in 0..<6 {
             if CFEqual(current,editor) { return true }
@@ -332,11 +380,33 @@ private enum AXTarget {
         }
         return false
     }
+
+    // Some custom views omit AXWindow. Prefer explicit ancestry. For a
+    // detached WeChat text area require another exact hit in the focused
+    // window on every validation, including immediately before typing.
+    static func belongs(_ field: AXUIElement, to window: AXUIElement, app: TargetEditorRules.App,
+                        system: AXUIElement, point: CGPoint) -> Bool {
+        if let owner = node(field,kAXWindowAttribute) { return CFEqual(owner,window) }
+        guard let process = pid(window), pid(field) == process else { return false }
+        var current = field
+        for _ in 0..<12 {
+            guard let parent = node(current,kAXParentAttribute) else { break }
+            if CFEqual(parent,window) { return true }
+            guard pid(parent) == process, role(parent) != kAXWindowRole else { return false }
+            current = parent
+        }
+        guard app == .wechat, let outer = frame(window), let inner = frame(field),
+              outer.contains(inner), inner.contains(point) else { return false }
+        var hit: AXUIElement?
+        return AXUIElementCopyElementAtPosition(system,Float(point.x),Float(point.y),&hit) == .success
+            && hit.map { CFEqual($0,field) } == true
+    }
 }
 
 // The two AX implementations are private to the serial worker. AX objects
 // never escape it. Only the immutable rectangle and capability are read by UI.
 private final class AXTargetBackend: TargetBackend, @unchecked Sendable {
+    private(set) var miss = TargetFocus.Miss.window
     private lazy var system: AXUIElement = {
         let root = AXUIElementCreateSystemWide()
         // The system-wide object sets this process's default AX timeout.
@@ -410,6 +480,7 @@ private final class AXTargetBackend: TargetBackend, @unchecked Sendable {
     }
 
     func editor(at point: CGPoint, in bounds: CGRect) -> TargetEditor? {
+        miss = .window
         guard AXIsProcessTrusted(), bounds.contains(point), !IsSecureEventInputEnabled() else { return nil }
         var hit: AXUIElement?
         guard AXUIElementCopyElementAtPosition(system,Float(point.x),Float(point.y),&hit) == .success,
@@ -419,17 +490,21 @@ private final class AXTargetBackend: TargetBackend, @unchecked Sendable {
               let box = AXTarget.frame(window), box.contains(point),
               AXTarget.active(app,window:window,in:bounds) else { return nil }
         if let current = candidates(bounds).first(where:{ $0.pid == pid && $0.frame == box }) { remember(current) }
+        let kind = TargetEditorRules.App(NSRunningApplication(processIdentifier:pid)?.bundleIdentifier)
+        miss = .hit
         guard let field = AXTarget.node(app,kAXFocusedUIElementAttribute),
-              AXTarget.matches(hit,field), let role = AXTarget.editorRole(field),
-              let frame = AXTarget.frame(field), frame.contains(point),
-              let selection = AXTarget.range(AXTarget.attr(field,kAXSelectedTextRangeAttribute)) else { return nil }
+              AXTarget.pid(field) == pid, AXTarget.matches(hit,field),
+              let frame = AXTarget.frame(field), frame.contains(point) else { return nil }
+        miss = .capability
+        guard let route = AXTarget.editorRoute(field,app:kind) else { return nil }
+        miss = .validation
         let visible = frame.intersection(box).intersection(bounds)
         guard !visible.isEmpty else { return nil }
-        let multiline = role == kAXTextAreaRole
         var rect = visible
         if visible.height > 72 {
-            var cursor = CFRange(location:selection.location,length:0)
-            if let arg = AXValueCreate(.cfRange,&cursor),
+            let selection = AXTarget.range(AXTarget.attr(field,kAXSelectedTextRangeAttribute))
+            var cursor = CFRange(location:selection?.location ?? 0,length:0)
+            if selection != nil, let arg = AXValueCreate(.cfRange,&cursor),
                let caret = AXTarget.unpack(AXTarget.parameter(field,kAXBoundsForRangeParameterizedAttribute,arg),
                                            .cgRect,CGRect.zero),
                caret.height > 0, caret.height <= 72, visible.contains(CGPoint(x:caret.midX,y:caret.midY)) {
@@ -438,50 +513,97 @@ private final class AXTargetBackend: TargetBackend, @unchecked Sendable {
                 rect = CGRect(x:visible.minX,y:point.y-20,width:visible.width,height:40).intersection(visible)
             }
         }
-        let editor = AXTargetEditor(app:app,window:window,field:field,bounds:bounds,
-                                    rect:rect,multiline:multiline)
+        let editor = AXTargetEditor(app:app,window:window,field:field,bounds:bounds,rect:rect,
+                                    system:system,point:point,pid:pid,kind:kind,route:route)
         return editor.valid() ? editor : nil
+    }
+}
+
+// Build a single balanced key pair for the verified process. Never generate
+// Return or shortcuts. Check the event's own UTF-16 payload before dispatch
+// so a long IME commit cannot be silently truncated or partially replayed.
+enum TargetKey {
+    static func events(_ op: TargetFocus.Edit, source: CGEventSource?) -> (CGEvent,CGEvent)? {
+        guard op.valid(multiline:false) else { return nil }
+        let key = CGKeyCode(op == .backspace ? kVK_Delete : kVK_ANSI_A)
+        guard let down = CGEvent(keyboardEventSource:source,virtualKey:key,keyDown:true),
+              let up = CGEvent(keyboardEventSource:source,virtualKey:key,keyDown:false) else { return nil }
+        for event in [down,up] {
+            event.flags = []
+            if case .insert(let text) = op {
+                let units = Array(text.utf16)
+                event.keyboardSetUnicodeString(stringLength:units.count,unicodeString:units)
+                var readback = [UniChar](repeating:0,count:units.count)
+                var count = 0
+                event.keyboardGetUnicodeString(maxStringLength:readback.count,actualStringLength:&count,unicodeString:&readback)
+                guard count == units.count, readback == units else { return nil }
+            }
+        }
+        return (down,up)
     }
 }
 
 private final class AXTargetEditor: TargetEditor, @unchecked Sendable {
     let rect: CGRect
     let multiline: Bool
-    private let app, window, field: AXUIElement
+    private let app, window, field, system: AXUIElement
+    private let point: CGPoint
+    private let pid: pid_t
+    private let kind: TargetEditorRules.App
+    private let route: TargetEditorRules.Route
     private let bounds: CGRect
     private let activity: [UInt32]
 
     // Only counters. A local click (including one in the same text field)
     // or local typing invalidates the grant without observing any keystrokes.
-    private static var localActivity: [UInt32] {
+    static var localActivity: [UInt32] {
         [CGEventType.leftMouseDown,.rightMouseDown,.otherMouseDown,.keyDown].map {
             CGEventSource.counterForEventType(.hidSystemState,eventType:$0)
         }
     }
 
     init(app: AXUIElement, window: AXUIElement, field: AXUIElement, bounds: CGRect,
-         rect: CGRect, multiline: Bool) {
+         rect: CGRect, system: AXUIElement, point: CGPoint, pid: pid_t,
+         kind: TargetEditorRules.App, route: TargetEditorRules.Route) {
         self.app = app
         self.window = window
         self.field = field
         self.bounds = bounds
         self.rect = rect
-        self.multiline = multiline
+        self.system = system
+        self.point = point
+        self.pid = pid
+        self.kind = kind
+        self.route = route
+        self.multiline = route == .multilineSelection
         activity = Self.localActivity
     }
 
     func valid() -> Bool {
         guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(), activity == Self.localActivity,
               AXTarget.active(app,window:window,in:bounds),
-              let owner = AXTarget.node(field,kAXWindowAttribute), CFEqual(owner,window),
+              AXTarget.belongs(field,to:window,app:kind,system:system,point:point),
               let current = AXTarget.node(app,kAXFocusedUIElementAttribute), CFEqual(current,field),
-              AXTarget.editorRole(field) == (multiline ? kAXTextAreaRole : kAXTextFieldRole),
+              AXTarget.editorRoute(field,app:kind) == route,
               let visible = AXTarget.frame(field), visible.intersects(rect) else { return false }
         return true
     }
 
     func apply(_ op: TargetFocus.Edit, permit: () -> Bool) -> Bool {
         guard op.valid(multiline:multiline), valid() else { return false }
+        if route == .application {
+            guard let source = CGEventSource(stateID:.privateState),
+                  let (down,up) = TargetKey.events(op,source:source), CGPreflightPostEventAccess(),
+                  !IsSecureEventInputEnabled(), AXTarget.pid(field) == pid,
+                  AXTarget.active(app,window:window,in:bounds),
+                  let current = AXTarget.node(app,kAXFocusedUIElementAttribute), CFEqual(current,field),
+                  CGEventSource.flagsState(.combinedSessionState)
+                      .intersection([.maskCommand,.maskControl,.maskAlternate,.maskShift]).isEmpty,
+                  permit(), activity == Self.localActivity else { return false }
+            down.postToPid(pid)
+            up.postToPid(pid)
+            return true
+        }
         let replacement: String
         switch op {
         case .insert(let value): replacement = value
@@ -505,7 +627,7 @@ private final class AXTargetEditor: TargetEditor, @unchecked Sendable {
             }
             replacement = ""
         }
-        guard permit(), activity == Self.localActivity else { return false }
+        guard permit(), !IsSecureEventInputEnabled(), activity == Self.localActivity else { return false }
         return AXUIElementSetAttributeValue(field,kAXSelectedTextAttribute as CFString,replacement as CFString) == .success
     }
 }

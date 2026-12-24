@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action 'none'">
+<title>触界 · 网页输入测试</title>
+<style>
+    body { margin: 5vh auto; max-width: 720px; padding: 0 36px; color: #19302e;
+           background: #f3f7f6; font: 18px/1.5 system-ui, sans-serif }
+    h1 { font-size: 28px; margin-bottom: 4px }
+    p { margin: 0 0 24px; color: #506864 }
+    label, section { display: block; margin-bottom: 18px; font-weight: 600 }
+    input, textarea, [contenteditable] { display: block; margin-top: 6px; width: 100%;
+        background: white; padding: 12px; box-sizing: border-box; min-height: 54px;
+        border: 1px solid #becece; border-radius: 8px; font: 20px/1.4 system-ui, sans-serif }
+    :focus { outline: 2px solid #526e9a; outline-offset: 1px }
+    [readonly] { background: #e7ebef }
+</style>
+<main>
+    <h1>触界 · 网页输入测试</h1>
+    <p>仅使用示例文字。页面不联网，也不提交表单。测试结束后关闭此标签页。</p>
+    <label>普通输入框<input type="text" placeholder="用 Pad 输入「北京」" autocomplete="off"></label>
+    <label>多行输入框<textarea rows="2" placeholder="试试换行和退格" autocomplete="off"></textarea></label>
+    <section>网页编辑区<div contenteditable="true" role="textbox" aria-label="网页编辑区"></div></section>
+    <label>只读对照<input type="text" readonly value="点这里不应弹出键盘"></label>
+</main>
+</html>

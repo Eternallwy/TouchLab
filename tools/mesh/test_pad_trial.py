@@ -39,6 +39,7 @@ class TrialTest(unittest.TestCase):
                  "grant-confirm", "grant-scope-changed", "session-ready", "session-edited",
                  "session-control-held", "session-control-restored", "session-swipe-started",
                  "session-swipe-up", "session-swipe-down",
+                 "focus-no-window", "focus-no-match", "focus-unsupported", "focus-invalid", "focus-expired",
                  "mac-p2p 0 0 12 0 2 2",
                  "parallel 40 2 0 7 12 60", "train 50 9 2 46 50782 3",
                  "burst 9 314123 1 2 5678 5", "split 3 12800 92000 140000 380000 620000",
