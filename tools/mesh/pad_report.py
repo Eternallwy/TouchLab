@@ -1,17 +1,21 @@
 """Offline report for one Pad run. Never echo log text or device identifiers."""
 import json
 import math
+from bisect import bisect_left
 from pathlib import Path
 import re
 from statistics import median
 
 # Use the same allowlist for live capture and offline reading. Only bounded
 # unsigned ASCII decimals belong in Mac relay counters.
-RELAY_RECORD = r"(flow|recovery|window|pipeline|delivery)((?: [0-9]{1,12}){6})"
+_RELAY_KINDS = ("flow", "recovery", "window", "pipeline", "source", "display", "capture", "intake",
+                "encode", "parallel", "admission", "delivery", "repair", "large", "train", "burst", "split")
+RELAY_RECORD = "(" + "|".join(_RELAY_KINDS) + r")((?: [0-9]{1,12}){6})"
+_STAMP = r"[0-9]{1,12}(?:\.[0-9]{1,9})?"
 _BYTES = r"(0|[1-9][0-9]{0,11})"
 _PAD_MESH = re.compile(rf"^PAD_MESH direct={_BYTES} relay={_BYTES} other={_BYTES}$", re.M)
 _PAD_UDP = re.compile(rf"^PAD_UDP udp={_BYTES} tcp={_BYTES} fast=([01])$", re.M)
-_MAC_UDP = re.compile(rf"([0-9]{{1,12}}(?:\.[0-9]{{1,9}})?) TL_PHASE mac-udp {_BYTES} {_BYTES} ([01])")
+_MAC_UDP = re.compile(rf"({_STAMP}) TL_PHASE mac-udp {_BYTES} {_BYTES} ([01])")
 
 
 def _lines(path):
@@ -88,7 +92,7 @@ def _video_pauses(log):
     durations = []
     last = -1
     for line in log:
-        m = re.fullmatch(r"([0-9]{1,12}(?:\.[0-9]{1,9})?) TL_PHASE (video-paused|video-resumed)", line)
+        m = re.fullmatch(rf"({_STAMP}) TL_PHASE (video-paused|video-resumed)", line)
         if not m:
             continue
         stamp = float(m[1])
@@ -129,12 +133,26 @@ def _route(samples):
 def _video(last, first=None):
     # Use only cumulative counters. For a motion window, subtract the *same*
     # two Pad polls used for fps. Missing fields on older builds are unknown.
+    # Validate the session peak in both polls but never subtract it.
+    peak = "#" if first is None else r"[0-9]{1,12}"
+    peak_label = "，全程最长 {} ms。" if first is None else "。"
+    overflow = "，溢出时最多 {} 字节，跨度最长 {} 微秒" if first is None else ""
     fields = (
         (r"^关键帧补片请求 # 次，共 # 片。", "关键帧补片请求 {} 次，共 {} 片。"),
+        (r"^预测帧补片请求 # 次，其中整帧 # 次，请求后补齐 # 帧。",
+         "预测帧补片请求 {} 次，其中整帧 {} 次，请求后补齐 {} 帧（含自然到达和纠错）。"),
+        (r"^预测帧恢复 · 依赖失效 # 帧，补片超时 # 次，跨组补片 # 次。",
+         "预测帧恢复中依赖失效 {} 帧，补片超时 {} 次，跨组补片 {} 次。"),
         (r"^组帧 [0-9]+ 帧，丢弃 # 帧，恢复 [0-9]+ 片，请求关键帧 # 次，其中静止补帧实际发送 # 次",
          "组帧丢弃 {} 帧，关键帧请求 {} 次，其中静止补帧 {} 次。"),
         (r"解码队列溢出 # 次", "解码队列溢出 {} 次。"),
         (r"^443 解码 · 第七帧起接收 # 帧", "紧凑连续帧中，第七帧起额外保留 {} 帧。"),
+        (r"^443 解码恢复 · 短时衔接 # 帧，等待超限 # 次，容量超限 # 次。$",
+         "443 解码恢复 · 短时衔接 {} 帧，等待超限 {} 次，容量超限 {} 次。"),
+        (rf"^443 解码突发 · 扩容接收 # 帧，溢出时最多 {peak} 字节，跨度最长 {peak} 微秒，近期有输出 # 次，无输出 # 次。$",
+         "443 解码突发 · 扩容接收 {} 帧" + overflow + "，溢出时近期有输出 {} 次，无输出 {} 次。"),
+        (r"^443 组帧 · 大预测帧 # 帧，交付才达 50 ms 共 # 次，首片至交付至少 33 ms 共 # 次，最长 " + peak + r" ms。$",
+         "443 组帧 · 大预测帧 {} 帧，交付间隔到组帧时才达 50 ms 共 {} 次，首片至交付至少 33 ms 共 {} 次" + peak_label),
         (r"^443 送显 · 相邻帧分开预约 # 次", "相邻帧分开预约 {} 次。"),
         (r"^443 时序 · 上帧尚未到期 # 次，间隔不足一次刷新 # 次，积压追赶 # 次。",
          "443 时序 · 上帧尚未到期 {} 次，间隔不足一次刷新 {} 次，积压追赶 {} 次。"),
@@ -165,15 +183,29 @@ def _video(last, first=None):
 def _relay_records(log, begin, end):
     # Per-period deltas, stamped when read on the Mac. Bucket the same way
     # as the original Pad baseline. IDR waits are included in blocked time.
-    records = {"flow": [], "recovery": [], "window": [], "pipeline": [], "delivery": []}
+    records = {kind: [] for kind in _RELAY_KINDS}
     for line in log:
-        match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?) TL_PHASE " + RELAY_RECORD, line)
+        match = re.fullmatch(rf"({_STAMP}) TL_PHASE " + RELAY_RECORD, line)
         if match and begin < float(match[1]) <= end:
             records[match[2]].append(tuple(map(int, match[3].split())))
     return records
 
 
+def _edge(log, begin, end):
+    data = [tuple(map(int, line.split()[3:])) for line in log
+            if re.fullmatch(_STAMP + r" TL_PHASE udp-edge(?: [0-9]{1,12}){12}", line)
+            and begin < float(line.split()[0]) <= end]
+    if data:
+        hg, hl, pg, pl, hb, pb, drops, asks, hits, sent, priority, peak = zip(*data)
+        yield (f"北京中继入口序号缺口和迟到包，Mac {sum(hg)}/{sum(hl)}，Pad {sum(pg)}/{sum(pl)}。"
+               f"限流 Mac {sum(hb)} 包、Pad {sum(pb)} 包，内核报告丢弃 {sum(drops)} 包，"
+               f"批处理最长 {max(peak)} 微秒，优先转发 {sum(priority)} 包。")
+        yield (f"Pad 请求补齐 {sum(asks)} 个外层序号，中继缓存命中 {sum(hits)} 片，"
+               f"发出 {sum(sent)} 片。序号缺口可能含乱序，发出不代表及时组帧。")
+
+
 def _relay(log, begin, end):
+    yield from _edge(log, begin, end)
     yield from _relay_split("Mac", [row for row in _mac_routes(log) if begin <= row[0] <= end])
     records = _relay_records(log, begin, end)
     flow = records["flow"]
@@ -189,11 +221,56 @@ def _relay(log, begin, end):
                f"送入编码器 {sum(submitted)} 帧，编码器丢弃 {sum(dropped)} 帧，"
                f"编码回调最长 {max(callback_ms)} ms，逐包发送累计 {sum(send_ms)} ms，"
                f"含封装共发送 {sum(wire_bytes)} 字节。")
+    if records["large"]:
+        yield _large(records["large"])
+    if records["train"]:
+        yield _train(records["train"])
+    if records["burst"]:
+        yield _burst(records["burst"])
+    if records["split"]:
+        yield _split(records["split"])
+    if records["source"]:
+        raw, replaced, idle, wait, gap, pts = zip(*records["source"])
+        yield (f"Mac 屏幕回调收到 {sum(raw)} 帧，交接前替换 {sum(replaced)} 帧，空闲通知 {sum(idle)} 次，"
+               f"交接最长 {max(wait)} ms，回调最长间隔 {max(gap)} ms，画面时间戳最长间隔 {max(pts)} ms。")
+    if records["intake"]:
+        yield _intake(records["intake"])
+    if records["display"]:
+        changed, held, flushed, expired, ticks, gap = zip(*records["display"])
+        yield (f"Mac 横滑进度变化 {sum(changed)} 次，暂存 {sum(held)} 次，随刷新提交 {sum(flushed)} 次，"
+               f"过期或失效 {sum(expired)} 次。刷新回调 {sum(ticks)} 次，最长间隔 {max(gap)} ms。"
+               "刷新回调不代表桌面内容变化或平板实显。")
+    if records["capture"]:
+        gap, slow, long_gap, vt, other, age = zip(*records["capture"])
+        label = "编码队列收到完整画面" if records["source"] else "原始完整画面回调"
+        yield (f"Mac {label}间隔最长 {max(gap)} ms，≥50 ms 共 {sum(slow)} 次，"
+               f"其中 ≥250 ms 共 {sum(long_gap)} 次。静止画面也可能产生长间隔。"
+               f"编码进行中覆盖待送画面 {sum(vt)} 帧，其他时段覆盖 {sum(other)} 帧，"
+               f"最新画面送编时距采集最长 {max(age)} ms。")
+    if records["encode"]:
+        gap, slow, long_gap, callbacks, elapsed, cadence = zip(*records["encode"])
+        yield (f"Mac 送编间隔最长 {max(gap)} ms，≥50 ms 共 {sum(slow)} 次，"
+               f"其中 ≥250 ms 共 {sum(long_gap)} 次。编码回调 {sum(callbacks)} 次，"
+               f"送编至回调累计 {sum(elapsed)} ms，帧率定时等待累计 {sum(cadence)} ms。")
+    if records["parallel"]:
+        second, depth, reordered, held, wait_ms, outputs = zip(*records["parallel"])
+        yield (f"Mac 并行送编 {sum(second)} 次，峰值 {max(depth)} 帧，回调乱序 {sum(reordered)} 次，"
+               f"交接等待 {sum(held)} 帧，回调到交接最长 {max(wait_ms)} ms，交给发送端 {sum(outputs)} 帧。")
+    if records["admission"]:
+        window, writer, queued, tail, paced, feedback = map(sum, zip(*records["admission"]))
+        yield (f"Mac 送编前等待发送窗口 {window} ms，发送占用 {writer} ms，待发队列 {queued} ms，"
+               f"等待尾包 {tail} ms，主动限速 {paced} ms，反馈或恢复 {feedback} ms。"
+               "按每次推迟到下次检查的实测间隔分类，含调度延迟，与已有发送统计重叠。")
     if records["delivery"]:
         samples, peak, pace, repairs, overrides, size = zip(*records["delivery"])
         delay = f"相对排队延迟峰值 {max(peak)} ms" if sum(samples) else "未观测到排队延迟样本"
         yield (f"Mac 收到 {sum(samples)} 条送达反馈，{delay}。发包目标采样 {min(pace)}–{max(pace)} kbps，"
                f"实际补发 {sum(repairs)} 片，关键帧因组帧时限提速 {sum(overrides)} 次，最长关键帧 {max(size)} 字节（含封装）。")
+    if records["repair"]:
+        unsent, duplicates, reserved, wait, requests, packets = zip(*records["repair"])
+        yield (f"Mac 关键帧补片跳过未首发 {sum(unsent)} 片、排队中重复 {sum(duplicates)} 片，"
+               f"预留 {sum(reserved)} 片，最长排队 {max(wait)} ms。"
+               f"预测帧接受补片请求 {sum(requests)} 次，实际补发 {sum(packets)} 片。")
     recovery = records["recovery"]
     if recovery:
         feedback, reencode, sent, failed, waiting, paced = map(sum, zip(*recovery))
@@ -211,6 +288,45 @@ def _relay(log, begin, end):
         yield (f"Mac 发送窗口统计共 {len(windows)} 段。末段结束时待确认帧数上限为 {final} 帧，"
                f"采样期间最高上限为 {peak} 帧。使用额外额度发送 {extra} 帧，收到有效组帧回执 {acks} 次。"
                f"达到帧数上限受限约 {frames_ms} ms，达到字节上限受限约 {bytes_ms} ms，均计入发送受限。")
+
+
+def _intake(records):
+    notify, idle, pts, misses, tries, success = zip(*records)
+    return (f"Mac 采集通知最长间隔 {max(notify)} ms，完整画面回调间隔 ≥50 ms 且有空闲通知 {sum(idle)} 次，"
+            f"时间戳间隔 ≥50 ms 共 {sum(pts)} 次。第二帧初次未放行 {sum(misses)} 次，"
+            f"定时复查 {sum(tries)} 次，复查后并行送编 {sum(success)} 帧。")
+
+
+def _large(records):
+    sent, ack, early, retry, peak, delay = zip(*records)
+    return (f"Mac 大关键帧发出 {sum(sent)} 次，确认 {sum(ack)} 次，已丢弃后提前恢复 {sum(early)} 次，"
+            f"等到重试时限 {sum(retry)} 次，最大 {max(peak)} 字节，已结束等待最长 {max(delay)} ms。")
+
+
+def _train(records):
+    total, large, slow, duration, size, extended = zip(*records)
+    return (f"Mac 预测帧 {sum(total)} 帧，其中大预测帧 {sum(large)} 帧。"
+            f"大预测帧从首发到数据发完至少 33 ms 共 {sum(slow)} 帧，最长 {max(duration)} ms，"
+            f"含封装最大 {max(size)} 字节。使用扩展交错 {sum(extended)} 次。")
+
+
+def _burst(records):
+    count, elapsed_us, over64, boosted, saved_us, deadline = map(sum, zip(*records))
+    average = f"平均数据发送耗时 {elapsed_us / count / 1000:.2f} ms" if count else "未计算平均耗时"
+    return (f"Mac 大预测帧计时 {count} 帧，{average}，其中超过 64 片 {over64} 帧。"
+            f"借用闲置时间提速 {boosted} 次，预计累计节省发包时间 {saved_us / 1000:.3f} ms。"
+            f"因 44 ms 截止时间提速 {deadline} 次。")
+
+
+def _split(records):
+    count, lead_us, elapsed_us, wire_bytes, large_bytes, total_bytes = map(sum, zip(*records))
+    # The timing and wire totals concern only split frames. The two payload
+    # counters cover all predictions, even when none used split scheduling.
+    timing = (f"从首发到发完数据平均 {elapsed_us / count / 1000:.2f} ms，含封装共 {wire_bytes} 字节。"
+              f"数据预计累计提前 {lead_us / 1000:.3f} ms 发完，不代表整帧发送提速。"
+              if count else "未计算平均耗时。")
+    return (f"Mac 分段调度大预测帧 {count} 帧，{timing}"
+            f"所有预测帧编码负载 {total_bytes} 字节，其中大预测帧 {large_bytes} 字节。")
 
 
 def _motion(folder, samples, log):
@@ -264,6 +380,14 @@ def _motion(folder, samples, log):
     p95 = gaps[math.ceil(.95 * len(gaps)) - 1]
     result.append(f"视频图层呈现 {fps:.2f} 帧/秒，间隔中位数 {median(gaps):.1f} ms，"
                   f"P95 {p95:.1f} ms，最长 {gaps[-1]:.1f} ms，超过 100 ms 共 {sum(g > 100 for g in gaps)} 次。")
+    # Include seconds with no presentations, exclude only the final partial second.
+    edges = [bisect_left(points, t) for t in range(points[0], points[-1] + 1, 10**9)]
+    per_second = sorted(b-a for a, b in zip(edges, edges[1:]))
+    if per_second:
+        result.append(f"首帧起 {len(per_second)} 个完整秒，实显帧数 P5 {per_second[math.ceil(.05*len(per_second))-1]}，"
+                      f"中位数 {median(per_second):g}，达到 60 帧共 {sum(n >= 60 for n in per_second)} 秒，"
+                      f"达到 90 帧共 {sum(n >= 90 for n in per_second)} 秒，"
+                      f"超过 1 秒的呈现间隔 {sum(g > 1000 for g in gaps)} 次。")
     return result
 
 
@@ -274,7 +398,21 @@ def _gestures(counts):
         yield "接收字节数，直连 {}，中继 {}，其他 {}。".format(*totals)
     if split:
         yield f"其中 Pad 中继收包累计 UDP {split[0]} 字节，TCP {split[1]} 字节。"
+    held = re.search(r"^三指保活 · 主动补发 ([0-9]{1,12}) 次，按住时超时 ([0-9]{1,12}) 次，"
+                     r"最近超时输入回执年龄 ([0-9]{1,12}) 毫秒，手势回执年龄 ([0-9]{1,12}) 毫秒，"
+                     r"发送最长间隔 ([0-9]{1,12}) 毫秒。$", counts, re.M)
+    if held:
+        retries, timeouts, age, reply, gap = map(int, held.groups())
+        yield f"三指保活主动补发 {retries} 次，按住时超时 {timeouts} 次。"
+        if timeouts:
+            yield (f"最近一次中断时，距上次有效输入回执 {age} ms，距手势回执 {reply} ms，"
+                   f"发送最长间隔 {gap} ms。")
     fields = (
+        (r"(?m)^PAD_WIFI held=([01])$", "Pad 末次 Wi-Fi 低延迟锁持有状态 {}（1 为已持有）。"),
+        (r"(?m)^三指采样 · 进度变化 ([0-9]{1,12}) 次，边界未变 ([0-9]{1,12}) 次，区间未变 ([0-9]{1,12}) 次。$",
+         "三指采样变化 {} 次，边界未变 {} 次，区间未变 {} 次。"),
+        (r"(?m)^三指发送 · 进度变化 ([0-9]{1,12}) 次，重复保活 ([0-9]{1,12}) 次。$",
+         "三指发包进度变化 {} 次，重复保活 {} 次。"),
         (r"持续时间 ([0-9]+) 毫秒", "最近采样时连接已持续 {} ms。"),
         (r"最近一次实时连接 · 平板发起 ([0-9]+) 次，提交 ([0-9]+) 次，取消 ([0-9]+) 次",
          "Pad 三指合计发起 {} 次，提交 {} 次，取消 {} 次。"),
@@ -322,6 +460,32 @@ def summarize(folder: Path) -> str:
     phases = {line.split()[-1] for line in log
               if re.fullmatch(r"[0-9]+(?:\.[0-9]+)? TL_PHASE [a-z-]+", line)}
     lines = ["Mac 本轮曾开启实测。" if "live-on" in phases else "未记录到 Mac 开启实测。"]
+    if "enrollment-issued" in phases and "requested" not in phases:
+        # Preflight and HTTP protocol switching alone do not prove enrollment.
+        timings = {}
+        for line in log:
+            hit = re.fullmatch(rf"({_STAMP}) TL_PHASE (enrollment-issued|registered|wan-request-control|wan-upgrade-control)", line)
+            if hit and (hit[2] == "enrollment-issued" or "enrollment-issued" in timings):
+                timings.setdefault(hit[2], float(hit[1]))
+        for phase, label in (("registered", "Mac 注册"), ("wan-request-control", "公网控制请求"),
+                             ("wan-upgrade-control", "公网控制协议升级")):
+            if phase in timings and timings[phase] >= timings["enrollment-issued"]:
+                lines.append(f"{label}发生在签发后 {timings[phase]-timings['enrollment-issued']:.1f} 秒。")
+        lines.append("尚未收到 Pad 的配对请求，无法确认双方已完成组网。")
+    if "requested" in phases and "approved" not in phases:
+        lines.append("Pad 请求已到达 Mac，本轮未完成授权。")
+        if "grant-confirm" in phases:
+            lines.append("Mac 已提交授权选择。")
+        if "grant-scope-changed" in phases:
+            lines.append("授权时显示器配置发生变化。")
+        if "share-permission" in phases or "live-permission" in phases:
+            lines.append("Mac 权限检查未通过。")
+    if "session-target" in phases:
+        for phase, label in (("session-target", "目标画面"), ("session-rendered", "渲染回执"),
+                             ("session-ready", "操作状态确认"), ("session-swipe-ok", "三指验证通过"),
+                             ("session-swipe-disabled", "三指验证未通过")):
+            count = sum(1 for line in log if re.fullmatch(r"[0-9]+(?:\.[0-9]+)? TL_PHASE " + phase, line))
+            lines.append(f"Mac 记录到{label} {count} 次。")
     if "first-frame-ack" not in phases:
         lines.append("缺少本轮首帧确认。")
     for event, description in (
@@ -346,6 +510,43 @@ def summarize(folder: Path) -> str:
         if match:
             configured, candidate = ("有" if v=="1" else "无" for v in match.groups())
             lines.append(f"{source} 握手时，STUN 配置{configured}，公网 IPv4 候选{candidate}。")
+    session_rows = (row for sample in reversed(samples) for row in sample[2].splitlines())
+    for row in session_rows:
+        hit = re.fullmatch(r"PAD_SESSION frame=(\d{1,12}) control=(\d{1,12}) focus=(\d{1,12}) "
+                           r"edited=(\d{1,12}) rejected=(\d{1,12}) ime=(\d{1,12}) imeMaxMs=(\d{1,12})", row)
+        if hit:
+            frames, controls, grants, edits, rejected, ime, latency = hit.groups()
+            lines.append(f"Pad 确认新屏首帧 {frames} 次，完成放行 {controls} 次，编辑焦点 {grants} 次，"
+                         f"输入法显示 {ime} 次，最慢 {latency} ms，编辑确认 {edits} 次，拒绝 {rejected} 次。")
+            break
+    for source, rows, prefix in (
+        ("Mac", reversed(log), r"[0-9]+(?:\.[0-9]+)? TL_PHASE mac-route"),
+        ("Pad", (line for row in reversed(samples) for line in row[2].splitlines()), "PAD_ROUTE"),
+    ):
+        for row in rows:
+            if re.fullmatch(prefix + r"(?: [0-9]{1,12}){6}", row):
+                small, large, relay, errors, up, down = map(int, row.split()[-6:])
+                lines.append(f"{source} 后台探测直连应答小包 {small} 次、大包 {large} 次，"
+                             f"中继先应答 {relay} 次，失败或超时 {errors} 次。"
+                             f"优先直连 {up} 次，回退 {down} 次。")
+                break
+    for source, rows, prefix in (
+        ("Mac", reversed(log), r"[0-9]+(?:\.[0-9]+)? TL_PHASE mac-p2p"),
+        ("Pad", (line for row in reversed(samples) for line in row[2].splitlines()), "PAD_P2P"),
+    ):
+        for row in rows:
+            if re.fullmatch(prefix + r"(?: [0-9]{1,12}){5} [012]", row):
+                local, peer, sent, received, replies, state = map(int, row.split()[-6:])
+                mapping = ("未知", "相同", "不同")[state]
+                lines.append(f"{source} 末次公网候选本机 {local} 个、对端 {peer} 个，"
+                             f"UDP 发现包累计发出 {sent}、认证收到 {received}。"
+                             f"最近一轮 IPv4 STUN 应答 {replies} 次，观察到的映射{mapping}。")
+                break
+    for row in reversed(log):
+        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)? TL_PHASE mac-traffic(?: [0-9]{1,12}){3}", row):
+            direct, relay, other = map(int, row.split()[-3:])
+            lines.append(f"Mac 累计收包字节数，直连 {direct}，中继 {relay}，其他 {other}。")
+            break
     if not samples:
         lines.append("没有本轮 Pad 连接统计，无法判断画面与手势表现。")
     else:
@@ -354,19 +555,37 @@ def summarize(folder: Path) -> str:
                         if 2 <= int(w) <= 4096 and 2 <= int(h) <= 4096})
         if sizes:
             lines.append("Pad 解码过的画面尺寸为 " + "、".join(f"{w}×{h}" for w,h in sizes) + " 像素。")
-        lines.append("\n运动条采样窗口")
-        lines.extend(_motion(folder, samples, log))
+        if (folder/'gestures-only').exists():
+            lines.append("\n本轮未启动运动条。")
+        else:
+            lines.append("\n运动条采样窗口")
+            lines.extend(_motion(folder, samples, log))
         lines.append("\n本次连接累计（截至 Pad 末次有效采样）")
+        session = _relay_records(log, 0, samples[-1][1])
+        if session["intake"]:
+            lines.append(_intake(session["intake"]))
+        if session["large"]:
+            lines.append(_large(session["large"]))
+        if session["train"]:
+            lines.append(_train(session["train"]))
+        if session["burst"]:
+            lines.append(_burst(session["burst"]))
+        if session["split"]:
+            lines.append(_split(session["split"]))
         lines.extend(_gestures(samples[-1][2]))
         lines.extend(_video(samples[-1][2]))
     relay = [list(map(int,line.split()[3:])) for line in log
-             if re.fullmatch(r"[0-9]+(?:\.[0-9]+)? TL_PHASE udp-flow(?: [0-9]{1,12}){7}",line)]
+             if re.fullmatch(_STAMP + r" TL_PHASE udp-flow(?: [0-9]{1,12}){7}",line)]
+    edge = list(_edge(log, 0, math.inf))
+    if relay or edge:
+        lines.append("\n中继全程统计（可能包含 Pad 末次采样之后的记录）")
     if relay:
         host_gap, pad_gap, host_count, pad_count, to_pad, to_host, errors = zip(*relay)
-        lines.append(f"\n北京 UDP 中继 {len(relay)} 段统计，含认证探测。"
+        lines.append(f"北京 UDP 中继 {len(relay)} 段统计，含认证探测。"
                      f"来自 Mac {sum(host_count)} 包，最长间隔 {max(host_gap)} ms。"
                      f"来自 Pad {sum(pad_count)} 包，最长间隔 {max(pad_gap)} ms。"
                      f"发往 Pad {sum(to_pad)} 字节，发往 Mac {sum(to_host)} 字节，本地发送失败 {sum(errors)} 次。")
+    lines.extend(edge)
     mac = list(_mac_routes(log))
     if mac:
         _, udp, tcp, _ = mac[-1]

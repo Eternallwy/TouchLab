@@ -1,6 +1,77 @@
 import AppKit
 import Combine
 import CryptoKit
+import QuartzCore
+
+// Request a fast compositor cadence only while the approved display is
+// moving. The callback observes scheduling, not physical frame presentation.
+@MainActor
+private final class SwipeRefresh {
+    private var link: CADisplayLink?
+    private var until = 0.0
+    private var lastTick: TimeInterval?
+    private var activity: NSObjectProtocol?
+    var display: ((TimeInterval) -> Void)?
+    private(set) var ticks = 0, peak = 0
+
+    func configure(_ id: CGDirectDisplayID) {
+        stop()
+        guard let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
+        }), screen.maximumFramesPerSecond >= 90 else { return }
+        let hz = Float(min(screen.maximumFramesPerSecond,120))
+        let source = screen.displayLink(target:self,selector:#selector(refresh(_:)))
+        // Keep the display link on the panel's fastest supported cadence
+        // during motion only. The OS still chooses the actual refresh rate.
+        source.preferredFrameRateRange = CAFrameRateRange(minimum:hz,maximum:hz,preferred:hz)
+        source.isPaused = true
+        source.add(to:.main,forMode:.common)
+        link = source
+    }
+
+    func wake(_ now: TimeInterval) -> Bool {
+        guard let link else { return false }
+        // A series of Space changes can be ~750 ms apart. Keep the
+        // compositor request warm through the settle and the next touch.
+        until = now+0.85
+        if link.isPaused {
+            activity = ProcessInfo.processInfo.beginActivity(options:[.userInitiatedAllowingIdleSystemSleep,.latencyCritical],
+                                                             reason:"触界 · 三指桌面切换")
+            link.isPaused = false
+        }
+        // If scheduling slows down, bypass coalescing until ticks resume.
+        return lastTick.map { now-$0 < 0.014 } ?? false
+    }
+
+    @objc private func refresh(_ source: CADisplayLink) {
+        guard source === link else { return }
+        let t = ProcessInfo.processInfo.systemUptime
+        if t >= until { pause(); return }
+        if let lastTick { peak = max(peak,Int((t-lastTick)*1000)) }
+        lastTick = t
+        ticks += 1
+        display?(t)
+    }
+
+    func poll(_ t: TimeInterval) {
+        if t >= until && activity != nil { pause() }
+    }
+
+    private func pause() {
+        link?.isPaused = true
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        activity = nil
+        lastTick = nil
+    }
+    func stop() {
+        pause()
+        link?.invalidate()
+        link = nil
+        ticks = 0
+        peak = 0
+    }
+    func resetCounts() { ticks = 0; peak = 0 }
+}
 
 // A pairing can open a control socket but cannot select or publish a display.
 // Only a local confirmation freezes the permitted set for this share.
@@ -9,6 +80,10 @@ final class VideoShare: ObservableObject {
     struct Screen: Identifiable, Equatable {
         let id: CGDirectDisplayID
         let name: String
+        var geometry: CGRect = .zero
+        var rotation: Double = 0
+        var pixels: CGSize = .zero
+        var builtin: Bool = false
     }
 
     @Published private(set) var screens = [Screen]()
@@ -24,6 +99,28 @@ final class VideoShare: ObservableObject {
     private(set) var epoch: UInt32 = 1
     var onRetire: (() -> Void)?
     var onSubscribe: (() -> Void)?
+    var recentFeedback: Bool { subscribed && now-heard < 1.2 }
+    var product = false
+    var preferSpeed = false
+    var onGeneration: (() -> Void)?
+    var onTopology: (() -> Void)?
+    var activeScreen: Screen? { sharing && allowed.indices.contains(index) ? allowed[index] : nil }
+    func transmitted(_ number: UInt32) -> Bool { sender?.transmitted(number) == true }
+    private let refresh = SwipeRefresh()
+    var onDisplay: ((TimeInterval) -> Void)? {
+        get { refresh.display }
+        set { refresh.display = newValue }
+    }
+    private var changed = 0, buffered = 0, flushed = 0, expired = 0
+    func beginSwipe(_ t: TimeInterval) { _ = refresh.wake(t) }
+    func wakeDisplay(_ t: TimeInterval) -> Bool {
+        changed += 1
+        return refresh.wake(t)
+    }
+    func heldUpdate() { buffered += 1 }
+    func displayUpdate(stale: Bool) {
+        if stale { expired += 1 } else { flushed += 1 }
+    }
     private weak var mesh: LiveMesh?
     var lightweight: Bool { mesh?.lightweight == true }
     private var reportedSend = false
@@ -81,7 +178,10 @@ final class VideoShare: ObservableObject {
         #else
         let id = allowed[index].id
         guard CGDisplayIsActive(id) != 0, CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay else { return nil }
-        return CGDisplayBounds(id)
+        let bounds = CGDisplayBounds(id)
+        guard !product || (allowed[index].geometry == bounds && allowed[index].rotation == CGDisplayRotation(id))
+        else { return nil }
+        return bounds
         #endif
     }
 
@@ -129,20 +229,50 @@ final class VideoShare: ObservableObject {
     }
 
     #if !LOOPBACK_TEST
-    private func updateScreens() {
+    func updateScreens() {
         let current: [Screen] = NSScreen.screens.prefix(16).compactMap { screen in
             guard let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value,
                   CGDisplayIsActive(id) != 0, CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay else { return nil }
             let label = CGDisplayIsBuiltin(id) != 0 ? "内建屏幕" : screen.localizedName
-            return Screen(id:id,name:"\(label) #\(id)")
+            let mode = CGDisplayCopyDisplayMode(id)
+            return Screen(id:id,name:"\(label) #\(id)",geometry:CGDisplayBounds(id),
+                          rotation:CGDisplayRotation(id),
+                          pixels:CGSize(width:mode?.pixelWidth ?? CGDisplayPixelsWide(id),
+                                        height:mode?.pixelHeight ?? CGDisplayPixelsHigh(id)),
+                          builtin:CGDisplayIsBuiltin(id) != 0)
         }
         guard screens != current else { return }
-        if sharing && !allowed.allSatisfy({ current.contains($0) }) {
+        if sharing && !product && !allowed.allSatisfy({ current.contains($0) }) {
             stop("显示器已变化，请重新选择共享范围。")
         }
         screens = current
         if !current.contains(where:{ $0.id == selected }) { selected = current.first?.id ?? 0 }
         if current.count < 2 { allowSwitch = false }
+        if product { onTopology?() }
+    }
+
+    // A product connection has an explicit, frozen subset. A new target is
+    // selected by its session token, never by the cursor or a rotation flag.
+    func selectProduct(_ scope: [Screen], first: CGDirectDisplayID) -> Bool {
+        guard product, subscribed, now-heard < 1.2, Session.tabletDesktopAvailable(),
+              CGPreflightScreenCaptureAccess(), !scope.isEmpty, epoch < UInt32(Int32.max)-1,
+              scope.allSatisfy({ screens.contains($0) }), scope.contains(where:{ $0.id == first })
+        else { return false }
+        if sharing {
+            allowed = scope
+            change(to:scope.firstIndex(where:{ $0.id == first })!)
+        } else { begin(scope,first:first) }
+        return true
+    }
+
+    func retireProductTarget() {
+        guard sharing && product else { return }
+        retire()
+        allowed = []
+        index = 0
+        sharing = false
+        stats = ""
+        reply()
     }
 
     func start(_ approved: [Screen], first: CGDirectDisplayID) {
@@ -194,6 +324,7 @@ final class VideoShare: ObservableObject {
         selected = allowed[i].id
         note = "正在共享 \(allowed[i].name)"
         stats = "等待平板确认…"
+        onGeneration?()
         reply()
     }
 
@@ -210,6 +341,8 @@ final class VideoShare: ObservableObject {
     }
 
     private func retire() {
+        refresh.stop()
+        changed = 0; buffered = 0; flushed = 0; expired = 0
         pendingSize = nil
         reportStartup()
         reportedSend = false
@@ -279,7 +412,7 @@ final class VideoShare: ObservableObject {
             if !subscribed {
                 subscribed = true
                 onSubscribe?()
-                note = "切屏后，三指滑动前请先把指针移到目标屏幕。"
+                note = product ? "等待 Pad 选择共享屏幕。" : "实验模式仅用于预演和兼容检查。"
             }
             if sharing && f.epoch == epoch {
                 if let paused = suspendedAt {
@@ -292,6 +425,7 @@ final class VideoShare: ObservableObject {
                         return
                     }
                     suspendedAt = nil
+                    onGeneration?()
                     mesh?.phase(.resumed)
                     note = "正在共享 \(allowed[index].name)"
                 }
@@ -301,7 +435,7 @@ final class VideoShare: ObservableObject {
                     testBurstAck = true
                 }
                 #endif
-                if f.wantsNextDisplay && allowed.count > 1 {
+                if !product && f.wantsNextDisplay && allowed.count > 1 {
                     change(to:(index+1) % allowed.count)
                     return
                 }
@@ -357,7 +491,7 @@ final class VideoShare: ObservableObject {
                 }
             }
             sender = output
-            output.setFast(mesh?.fast == true)
+            output.setFast(mesh?.fast == true, relayCeiling:mesh?.relayCeiling)
             output.renew(t,received:0,lost:lossBaseline)
             output.control(lightweight ? lastControl : t,recovering:false)
             lastKey = t
@@ -365,9 +499,16 @@ final class VideoShare: ObservableObject {
             stats = "等待首帧…"
             #if !LOOPBACK_TEST
             guard Session.tabletDesktopAvailable() else { stop("请解锁 Mac 后重新连接。"); return }
-            let stream = DeskCapture(id:allowed[index].id,bitrate:output.encodingLimit().bitrate,
-                                     lightweight:lightweight,udp:mesh?.udp == true,viewport:viewport?.size,
-                                     limit:output.encodingLimit,onFrame:output.submit) { [weak self] message in
+            let initial = output.encodingLimit()
+            var size = viewport?.size
+            if preferSpeed, let v = size, max(v.width,v.height) > 1920 {
+                let scale = 1920.0 / Double(max(v.width,v.height))
+                size = (Int(Double(v.width)*scale),Int(Double(v.height)*scale),v.hz)
+            }
+            let stream = DeskCapture(id:allowed[index].id,excludeHost:product,bitrate:initial.bitrate,
+                                     lightweight:lightweight,initialFast:initial.fast,viewport:size,
+                                     limit:output.encodingLimit,lookahead:output.lookaheadRate,handoff:output.handoffLimit,
+                                     onFrame:output.submit) { [weak self] message in
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.epoch == generation else { return }
                     self.mesh?.phase(.captureFailed)
@@ -375,6 +516,7 @@ final class VideoShare: ObservableObject {
                 }
             }
             capture = stream
+            if lightweight { refresh.configure(allowed[index].id) }
             stream.start()
             #endif
             mesh?.phase(.captureStarted)
@@ -382,8 +524,9 @@ final class VideoShare: ObservableObject {
     }
 
     func poll(_ t: TimeInterval) {
+        refresh.poll(t)
         guard subscribed else { return }
-        if let mesh, mesh.udp { sender?.setFast(mesh.fast) }
+        if let mesh, mesh.udp { sender?.setFast(mesh.fast, relayCeiling:mesh.relayCeiling) }
         reportStartup()
         if t-heard >= 6 || (suspendedAt.map { t-$0 >= 5 } ?? false) {
             subscribed = false
@@ -409,8 +552,22 @@ final class VideoShare: ObservableObject {
         if lightweight {
             #if !LOOPBACK_TEST
             if let c = capture?.counts.sample() {
+                mesh?.relayScreen(source:(c.incoming,c.superseded,c.idle,c.queueMS,c.source.peakMS,c.sourceMS),
+                                  display:(changed,buffered,flushed,expired,refresh.ticks,refresh.peak))
+                mesh?.relayIntake((c.callbackGapMS,c.idleGaps,c.ptsGaps,
+                                   c.lookaheadMisses,c.lookaheadRetries,c.lookaheadRecovered))
+                changed = 0; buffered = 0; flushed = 0; expired = 0
+                refresh.resetCounts()
                 mesh?.relayPipeline(images:c.images,attempts:c.attempts,dropped:c.dropped,
                                     peakMS:c.peakMS,sendMS:sender.packetTimeMS(),bytes:bytes)
+                let prediction = sender.predictionSample()
+                mesh?.relayPredictions(prediction.train,burst:prediction.burst,split:prediction.split)
+                mesh?.relayStages(capture:(c.capture.peakMS,c.capture.atLeast50,c.capture.atLeast250,
+                                           c.replacedVT,c.replacedOther,c.newestMS),
+                                  encode:(c.encode.peakMS,c.encode.atLeast50,c.encode.atLeast250,
+                                          c.callbacks,Int(c.callbackSeconds*1000),Int(c.cadenceSeconds*1000)),
+                                  admission:sender.admissionSample(),
+                                  parallel:(c.parallel,c.depth,c.reordered,c.held,c.outputMS,c.outputs))
             }
             #endif
             let s = sender.relaySample()
@@ -421,7 +578,11 @@ final class VideoShare: ObservableObject {
             let d = sender.deliverySample()
             mesh?.relayDelivery(count:d.count,peakMS:d.peakMS,kbps:d.kbps,
                                 repairs:d.repairs,oversized:d.oversized,maxKey:d.maxKey)
+            let p = sender.repairSample()
+            mesh?.relayRepair(unsent:p.unsent,duplicates:p.duplicates,reserved:p.reserved,
+                              waitMS:p.waitMS,requests:p.requests,packets:p.packets)
             let r = sender.recoverySample()
+            mesh?.relayLarge(sender.keySample())
             mesh?.relayRecovery(requests:r.requests,refreshes:r.refreshes,keys:r.keys,
                                 failures:r.failures,keyMS:r.keyMS,paceMS:r.paceMS)
         }

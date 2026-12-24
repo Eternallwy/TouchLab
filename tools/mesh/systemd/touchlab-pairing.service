@@ -1,0 +1,41 @@
+[Unit]
+Description=TouchLab isolated single-room pairing pilot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/touchlab-pairing
+EnvironmentFile=/etc/touchlab-pairing/endpoint.conf
+RuntimeDirectory=touchlab-pairing
+RuntimeDirectoryMode=0700
+LoadCredential=host.token:/etc/touchlab-pairing/host.token
+LoadCredential=server.key:/etc/touchlab-pairing/tls/server.key
+LoadCredential=server.crt:/etc/touchlab-pairing/tls/server.crt
+ExecStart=/usr/bin/python3 -E -s -B /opt/touchlab-pairing/pairing_service.py --public-ip ${PUBLIC_IPV4} --api-port 8443 --mesh-port 8444 --runtime /run/touchlab-pairing --cert ${CREDENTIALS_DIRECTORY}/server.crt --key ${CREDENTIALS_DIRECTORY}/server.key --host-token ${CREDENTIALS_DIRECTORY}/host.token --headscale /opt/touchlab-pairing/headscale
+KillMode=control-group
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+UMask=0077
+LimitCORE=0
+TasksMax=64
+MemoryMax=384M
+
+[Install]
+WantedBy=multi-user.target

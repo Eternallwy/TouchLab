@@ -4,6 +4,39 @@ import UniformTypeIdentifiers
 
 let labVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
 
+// Only changed, authenticated positions reach this buffer. Keep the first
+// update responsive and collapse sub-frame bursts to the newest real sample.
+// Never extrapolate motion or delay any begin, end or cancellation.
+struct TabletDisplayPacer {
+    private var last = -Double.infinity
+    private var pending: (value: Double, time: TimeInterval)?
+    var waiting: Bool { pending != nil }
+
+    mutating func immediate(_ value: Double, after submitted: Double, at now: TimeInterval) -> Bool {
+        // A reversal may undo an entire buffered move. Session validates
+        // this sample but posts no event, so keep the previous event time.
+        if value == submitted {
+            pending = nil
+            return true
+        }
+        if now-last < 0.005 {
+            pending = (value,now)
+            return false
+        }
+        pending = nil
+        last = now
+        return true
+    }
+
+    mutating func tick(at now: TimeInterval) -> Double? {
+        guard let pending else { return nil }
+        self.pending = nil
+        guard (0...0.020).contains(now-pending.time) else { return nil }
+        last = now
+        return pending.value
+    }
+}
+
 // Only the drag surface observes individual frames. The sidebar and action buttons
 // update on mode changes, not three times per pointer movement.
 struct MotionReading {
@@ -87,6 +120,15 @@ final class Session: ObservableObject {
     var tabletRunning: Bool { running && source == .tablet }
     var tabletVertical: Bool { source == .tablet && axis }
     private var tabletSign = 0.0
+    private var swipeBounds: CGRect?
+    private static let swipeChecks = DisplaySwipeChecks()
+    static func canTargetSwipe(_ bounds: CGRect) -> Bool { swipeChecks.allows(bounds) }
+    @discardableResult
+    static func beginSwipeCheck(_ bounds: CGRect, completion: @escaping (String) -> Void) -> Bool {
+        guard CGPreflightPostEventAccess(), tabletDesktopAvailable() else { return false }
+        return swipeChecks.arm(bounds,completion:completion)
+    }
+    static func cancelSwipeCheck(reset: Bool = false) { swipeChecks.abort(reset:reset) }
     let meter = MotionMeter()
     var fraction: Double { meter.reading.fraction }
     var label: String { meter.reading.label }
@@ -158,7 +200,7 @@ final class Session: ObservableObject {
             try DockBridge.event(.begin,0)
             direct = true
             detail = vertical ? "实测已开。上滑查看调度中心，下滑查看当前应用的窗口。按 Esc 取消。" :
-                "实测已开。请准备相邻桌面，将指针置于目标屏幕。按 Esc 取消。"
+                "实测已开。请准备相邻桌面。按 Esc 取消。"
         } catch { detail = error.localizedDescription }
     }
     private func start(_ axis: Bool, source: Source) -> Bool {
@@ -185,12 +227,14 @@ final class Session: ObservableObject {
             return true
         }
         let beforeEvent = clock
+        let target = swipeBounds.map { CGPoint(x:$0.midX,y:$0.midY) }
         do {
-            try DockBridge.event(output.step,output.progress,vertical:axis,post:live)
+            try DockBridge.event(output.step,output.progress,vertical:axis,post:live,target:target)
         } catch {
             if frames > 0 && live {
-                try? DockBridge.event(.cancel,lastEvent,vertical:axis,post:true)
+                try? DockBridge.event(.cancel,lastEvent,vertical:axis,post:true,target:target)
             }
+            if swipeBounds != nil { Self.cancelSwipeCheck(reset:true) }
             direct = false
             if error is GestureAccessError { needsGestureAccess = true }
             detail = error.localizedDescription
@@ -203,6 +247,7 @@ final class Session: ObservableObject {
         lastEvent = output.progress
         meter.reading = MotionReading(fraction:phase.terminal ? 0 : p, frames:frames+1, label:output.step.name)
         if phase.terminal {
+            if live, let swipeBounds { Self.swipeChecks.complete(swipeBounds,committed:phase == .end) }
             let elapsed = Int((clock-started)*1000)
             let cost = String(format:"%.2f",slowestEvent*1000)
             let reason = (finish ?? .playback).rawValue
@@ -217,6 +262,7 @@ final class Session: ObservableObject {
     }
     private func clear() {
         ended = clock
+        swipeBounds = nil
         running = false
         pointer = nil
         pendingLift = nil
@@ -228,18 +274,25 @@ final class Session: ObservableObject {
     // The receiver owns connectivity and packet ordering. One tablet gesture
     // uses one axis and direction, independently of local drag/replay settings.
     @discardableResult
-    func tablet(_ step: Step, _ position: Double, vertical: Bool) -> Bool {
+    func tablet(_ step: Step, _ position: Double, vertical: Bool, target: CGRect? = nil) -> Bool {
         guard position.isFinite, abs(position) <= 1,
               step != .end || abs(position) >= 0.5 else {
             if tabletRunning { stop(.tabletInvalid) }
             return false
         }
         if step == .begin {
-            guard !trackingPointer, start(vertical,source:.tablet) else { return false }
+            guard !running, !trackingPointer else { return false }
+            if let target {
+                guard target.width > 1, target.height > 1, !target.isInfinite, !target.isNull,
+                      !direct || Self.swipeChecks.begin(target,vertical:vertical) else { return false }
+            }
+            swipeBounds = target
+            guard start(vertical,source:.tablet) else { return false }
             tabletSign = 0
         } else {
             guard tabletRunning else { return false }
-            guard axis == vertical, position*tabletSign >= 0 else {
+            guard target == nil || target == swipeBounds,
+                  axis == vertical, position*tabletSign >= 0 else {
                 stop(.tabletInvalid)
                 return false
             }
@@ -254,6 +307,7 @@ final class Session: ObservableObject {
 
     func disconnectTablet() {
         if tabletRunning { stop(.tabletDisconnect) }
+        Self.cancelSwipeCheck(reset:true)
         direct = false
         live = false
     }
@@ -450,5 +504,148 @@ final class Session: ObservableObject {
         guard p.runModal() == .OK, let url = p.url else { return }
         do { try reportText(extra).write(to:url,atomically:true,encoding:.utf8) }
         catch { detail = "导出失败，请检查保存位置" }
+    }
+}
+
+// Dock may ignore the point even when CGEvent readback succeeds. Require one
+// explicit, user-driven test per display and layout. Only local blank panels
+// observe Space membership. No user window or screen contents are inspected.
+@MainActor
+private final class DisplaySwipeChecks {
+    private struct Screen: Equatable {
+        let id: CGDirectDisplayID
+        let bounds: CGRect
+        let pixels: CGSize
+        let angle: Double
+        let frame: CGRect
+
+        init?(_ screen: NSScreen) {
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+            id = number.uint32Value
+            guard CGDisplayIsActive(id) != 0, CGDisplayIsInMirrorSet(id) == 0 else { return nil }
+            bounds = CGDisplayBounds(id)
+            frame = screen.frame
+            angle = CGDisplayRotation(id)
+            pixels = CGSize(width:CGDisplayPixelsWide(id),height:CGDisplayPixelsHigh(id))
+        }
+    }
+    private enum State { case armed, moving, settling }
+    private struct Trial {
+        let screen: Screen
+        let markers: [NSPanel]
+        let callback: (String) -> Void
+        var state = State.armed
+        var pointer: CGPoint?
+    }
+    private var trial: Trial?
+    private var deadline: Task<Void,Never>?
+    private var layout = [Screen]()
+    private var passed = Set<CGDirectDisplayID>()
+
+    private func lookup(_ bounds: CGRect) -> Screen? {
+        let screens = NSScreen.screens
+        let current = screens.compactMap(Screen.init).sorted { $0.id < $1.id }
+        if layout != current || current.count != screens.count {
+            layout = current
+            abort(reset:true)
+        }
+        guard current.count == screens.count, current.count == 1 || NSScreen.screensHaveSeparateSpaces else { return nil }
+        return current.first { $0.bounds == bounds }
+    }
+
+    func allows(_ bounds: CGRect) -> Bool {
+        guard let screen = lookup(bounds) else { return false }
+        if let trial { return trial.screen == screen && trial.state != .settling }
+        return layout.count == 1 || passed.contains(screen.id)
+    }
+
+    func arm(_ bounds: CGRect, completion: @escaping (String) -> Void) -> Bool {
+        guard let target = lookup(bounds), layout.count > 1, trial == nil else { return false }
+        passed.remove(target.id)
+        let markers = layout.map { screen in
+            let point = CGRect(x:screen.frame.midX,y:screen.frame.midY,width:2,height:2)
+            let panel = NSPanel(contentRect:point,styleMask:[.borderless,.nonactivatingPanel],
+                                backing:.buffered,defer:false)
+            panel.collectionBehavior = [.ignoresCycle,.transient]
+            panel.isReleasedWhenClosed = false
+            panel.ignoresMouseEvents = true
+            panel.hidesOnDeactivate = false
+            panel.hasShadow = false
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.orderFrontRegardless()
+            return panel
+        }
+        guard markers.allSatisfy({ $0.isOnActiveSpace }) else {
+            markers.forEach { $0.orderOut(nil) }
+            return false
+        }
+        trial = Trial(screen:target,markers:markers,callback:completion)
+        after(15) { $0.finish("验证已超时，请重新验证目标屏幕。") }
+        return true
+    }
+
+    func begin(_ bounds: CGRect, vertical: Bool) -> Bool {
+        guard allows(bounds) else { return false }
+        if layout.count == 1 { return true }
+        // Mission Control can affect every display. A successful horizontal
+        // test is not evidence that app exposé has the same routing.
+        guard !vertical else { return false }
+        guard let test = trial else { return true }
+        guard test.state == .armed else { return false }
+        guard let pointer = CGEvent(source:nil)?.location,
+              layout.contains(where:{ $0.id != test.screen.id && $0.bounds.contains(pointer) }),
+              test.markers.allSatisfy({ $0.isOnActiveSpace }) else {
+            finish("验证需要鼠标停在另一块屏幕。请重新验证。")
+            return false
+        }
+        trial?.pointer = pointer
+        trial?.state = .moving
+        after(32) { $0.finish("手势未完成，请重新验证。") }
+        return true
+    }
+
+    func complete(_ bounds: CGRect, committed: Bool) {
+        guard let test = trial, test.state == .moving, test.screen.bounds == bounds else { return }
+        guard committed else { finish("手势已取消，请重新验证。"); return }
+        trial?.state = .settling
+        after(1.1) { $0.evaluate(bounds) }
+    }
+
+    private func evaluate(_ bounds: CGRect) {
+        guard let screen = lookup(bounds), let test = trial, test.state == .settling else {
+            finish("屏幕布局已变化，请重新验证。")
+            return
+        }
+        let changed = zip(layout,test.markers).compactMap { $1.isOnActiveSpace ? nil : $0.id }
+        guard let pointer = CGEvent(source:nil)?.location, test.pointer == pointer, changed == [screen.id] else {
+            finish("未证实独立切换目标屏幕，已停用三指切换。点按与滚动仍可用。")
+            return
+        }
+        passed.insert(screen.id)
+        finish("目标屏幕独立切换验证通过。")
+    }
+
+    private func after(_ seconds: Double, _ action: @escaping (DisplaySwipeChecks) -> Void) {
+        deadline?.cancel()
+        deadline = Task { [weak self] in
+            try? await Task.sleep(nanoseconds:UInt64(seconds*1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            action(self)
+        }
+    }
+
+    private func finish(_ result: String) {
+        let callback = trial?.callback
+        abort(reset:false)
+        callback?(result)
+    }
+
+    func abort(reset: Bool) {
+        deadline?.cancel()
+        deadline = nil
+        trial?.markers.forEach { $0.orderOut(nil) }
+        trial = nil
+        if reset { passed.removeAll() }
     }
 }

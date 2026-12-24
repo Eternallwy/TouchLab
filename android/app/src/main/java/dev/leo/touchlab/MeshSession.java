@@ -5,6 +5,12 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.DatagramSocket;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.util.Enumeration;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -21,6 +27,7 @@ final class MeshSession implements AutoCloseable {
         void waiting();
         void ready(String localInvite,int videoPort);
         void failed(String reason);
+        default void session(byte[] ciphertext) { throw new IllegalStateException(); }
     }
 
     static boolean isMeshCode(String value) {
@@ -47,7 +54,7 @@ final class MeshSession implements AutoCloseable {
         // UDP invitations can negotiate the faster video profile.
         final boolean relay443, auto443, selfHosted, udp;
         static final String AUTO_NOTICE="自动选路会查询 Cloudflare STUN 获取 UDP 映射，优先直连，直连失败时使用中继。";
-        private final String command, pairingKey;
+        private final String command, pairingKey, routeTarget;
 
         // The automatic helper can use 18 s for registration, 24 s for peer
         // discovery and 18 s for synchronization before its first stats sample.
@@ -94,7 +101,45 @@ final class MeshSession implements AutoCloseable {
             command="pad "+mode+" "+control+" "+endpoint+" "+fields[4]+" "+fields[5]
                     +(relay443 ? " "+fields[6] : "")+"\n";
             pairingKey=fields[fields.length-1];
+            routeTarget=udp && auto443 ? endpoint : null;
         }
+    }
+
+    // Android can restrict native interface enumeration. Only offer a global
+    // address from the network selected for this invitation's IPv4 endpoint.
+    // The helper rechecks the route and the local bind before advertising it.
+    static String sameLink(InetAddress source, Enumeration<InetAddress> addresses) {
+        if (!(source instanceof Inet4Address) || source.isAnyLocalAddress() || source.isLoopbackAddress())
+            return null;
+        while (addresses.hasMoreElements()) {
+            InetAddress item=addresses.nextElement();
+            if (!(item instanceof Inet6Address)) continue;
+            byte[] ip=item.getAddress();
+            if ((ip[0]&0xe0)!=0x20) continue;
+            // Remove the Android interface scope from a global address.
+            try {
+                return source.getHostAddress()+","+InetAddress.getByAddress(ip).getHostAddress();
+            } catch (IOException invalid) { return null; }
+        }
+        return null;
+    }
+
+    private static String localIPv6(Code code) {
+        if (code.routeTarget==null) return null;
+        int[] parts=address(code.routeTarget);
+        byte[] ip=new byte[4];
+        for (int i=0;i<4;i++) ip[i]=(byte)parts[i];
+        // Match the helper's source selection. No data is sent, no DNS lookup.
+        try (DatagramSocket route=new DatagramSocket()) {
+            route.connect(InetAddress.getByAddress(ip),41781);
+            InetAddress local=route.getLocalAddress();
+            NetworkInterface network=NetworkInterface.getByInetAddress(local);
+            if (network!=null && network.isUp() && !network.isLoopback() && !network.isPointToPoint())
+                return sameLink(local,network.getInetAddresses());
+        } catch (IOException | RuntimeException ignored) {
+            // IPv4 and relay are still available on restricted Android builds.
+        }
+        return null;
     }
 
     private static int[] address(String ip) {
@@ -119,7 +164,7 @@ final class MeshSession implements AutoCloseable {
 
     // No hostname resolution or alternate numeric encodings. A pinned control
     // service may be public or hosted on the local network.
-    private static boolean wanAddress(String ip) {
+    static boolean wanAddress(String ip) {
         int[] parts=address(ip);
         if (parts==null) return false;
         int a=parts[0], b=parts[1], c=parts[2];
@@ -196,23 +241,83 @@ final class MeshSession implements AutoCloseable {
         }
     }
 
+    private static long diagnosticValue(String value) {
+        if (!value.matches("0|[1-9][0-9]{0,11}")) throw new IllegalArgumentException();
+        return Long.parseLong(value);
+    }
+
+    // Cumulative probe outcomes and path switches are independent of payload
+    // deltas. Never let helper diagnostics change the toolbar or video mode.
+    static final class RouteStats {
+        private final long[] counts=new long[6];
+        final String line;
+
+        RouteStats(RouteStats previous,String[] fields) {
+            if (fields.length!=7 || !"ROUTE".equals(fields[0])) throw new IllegalArgumentException();
+            StringBuilder report=new StringBuilder("PAD_ROUTE");
+            for (int i=0;i<counts.length;i++) {
+                counts[i]=diagnosticValue(fields[i+1]);
+                if (previous!=null && counts[i]<previous.counts[i]) throw new IllegalArgumentException();
+                report.append(' ').append(counts[i]);
+            }
+            line=report.toString();
+        }
+    }
+
+    // Only disco writes and authenticated receives are cumulative. Candidate
+    // counts, recent STUN replies and observed mappings can change either way.
+    static final class P2PStats {
+        private final long discoTx,discoRx;
+        final String line;
+
+        P2PStats(P2PStats previous,String[] fields) {
+            if (fields.length!=7 || !"P2P".equals(fields[0])) throw new IllegalArgumentException();
+            long local=diagnosticValue(fields[1]), peer=diagnosticValue(fields[2]);
+            discoTx=diagnosticValue(fields[3]);
+            discoRx=diagnosticValue(fields[4]);
+            long stunReplies=diagnosticValue(fields[5]), mapping=diagnosticValue(fields[6]);
+            if (mapping>2 || (previous!=null && (discoTx<previous.discoTx || discoRx<previous.discoRx)))
+                throw new IllegalArgumentException();
+            line="PAD_P2P "+local+" "+peer+" "+discoTx+" "+discoRx+" "+stunReplies+" "+mapping;
+        }
+    }
+
     private final AtomicBoolean closed=new AtomicBoolean();
     private final CountDownLatch prepared=new CountDownLatch(1), stop=new CountDownLatch(1);
     private final CountDownLatch finished=new CountDownLatch(1);
     private final Listener listener;
     private volatile Stats stats=new Stats();
     private volatile String discovery="";
+    private volatile RouteStats routes;
+    private volatile P2PStats p2p;
     private volatile String failure="";
     private final long startedAt=System.nanoTime();
     private volatile String phase="准备私网";
     private volatile String policy="私网";
     // Set only by the stdout reader.
     private boolean ready;
+    private boolean product;
+    private volatile OutputStream sessionInput;
+    void enableProduct() { product = true; }
+
+    // The caller is a dedicated sender. The helper sees only application ciphertext.
+    void send(byte[] ciphertext) throws IOException {
+        OutputStream pipe = sessionInput;
+        if (!product || pipe == null || closed.get() || ciphertext.length < 28 || ciphertext.length > 8192)
+            throw new IOException();
+        String record = "SESSION "+java.util.Base64.getEncoder().encodeToString(ciphertext)+"\n";
+        pipe.write(record.getBytes(StandardCharsets.US_ASCII));
+        pipe.flush();
+    }
 
     MeshSession(Listener listener) { this.listener=listener; }
     Stats stats() { return stats; }
     boolean fastVideo() { return stats.fast; }
-    String discovery() { return discovery; }
+    String discovery() {
+        RouteStats sample=routes;
+        P2PStats peers=p2p;
+        return discovery+(sample==null ? "" : "\n"+sample.line)+(peers==null ? "" : "\n"+peers.line);
+    }
     String policy() { return policy; }
     String failure() { return failure; }
 
@@ -239,7 +344,19 @@ final class MeshSession implements AutoCloseable {
             home=Files.createTempDirectory(cache.toPath(),"mesh-");
             ProcessBuilder launcher=new ProcessBuilder(executable.getAbsolutePath());
             launcher.directory(home.toFile());
-            if (code.udp) launcher.environment().put("TOUCHLAB_PROBE_STATS","1");
+            launcher.environment().remove("TOUCHLAB_LOCAL_IPV6");
+            if (product) launcher.environment().put("TOUCHLAB_SESSION","1");
+            else launcher.environment().remove("TOUCHLAB_SESSION");
+            String local=localIPv6(code);
+            if (local!=null) launcher.environment().put("TOUCHLAB_LOCAL_IPV6",local);
+            if (code.udp) {
+                launcher.environment().put("TOUCHLAB_PROBE_STATS","1");
+                launcher.environment().put("TOUCHLAB_ROUTE_STATS","1");
+                launcher.environment().put("TOUCHLAB_P2P_STATS","1");
+            } else {
+                launcher.environment().remove("TOUCHLAB_ROUTE_STATS");
+                launcher.environment().remove("TOUCHLAB_P2P_STATS");
+            }
             launcher.environment().put("HOME",home.toString());
             launcher.environment().put("TMPDIR",home.toString());
             launcher.redirectError(new File("/dev/null"));
@@ -248,6 +365,7 @@ final class MeshSession implements AutoCloseable {
             OutputStream stdin=child.getOutputStream();
             stdin.write(code.command.getBytes(StandardCharsets.US_ASCII));
             stdin.flush();
+            if (product) sessionInput = stdin;
             phase="网络助手已启动，等待私网就绪";
             final Process running=child;
             String pairingKey=code.pairingKey;
@@ -261,6 +379,7 @@ final class MeshSession implements AutoCloseable {
         } catch (InterruptedException e) {
             fail("私网连接已中止。");
         } finally {
+            sessionInput = null;
             if (child!=null) terminate(child);
             if (reader!=null) {
                 try { reader.join(500); }
@@ -278,14 +397,32 @@ final class MeshSession implements AutoCloseable {
                 child.getInputStream(),StandardCharsets.US_ASCII))) {
             String line;
             boolean up=false;
+            String optional=null;
             String[] pending=null;
             while ((line=in.readLine())!=null) {
                 String[] fields=line.split(" ",-1);
+                String allowed=optional;
+                optional=null;
                 // The helper emits one final cumulative sample after STOP.
                 if (pending!=null) {
                     if (!"UDPSTATS".equals(fields[0])) throw new IllegalArgumentException();
                     stats=new Stats(stats,pending,fields);
                     pending=null;
+                    optional="ROUTE";
+                } else if (product && ready && fields.length == 2 && fields[0].equals("SESSION")) {
+                    if (fields[1].length() > 10924 || fields[1].length()%4 != 0)
+                        throw new IllegalArgumentException();
+                    byte[] ciphertext = java.util.Base64.getDecoder().decode(fields[1]);
+                    if (ciphertext.length < 28 || ciphertext.length > 8192) throw new IllegalArgumentException();
+                    if (!closed.get()) listener.session(ciphertext);
+                } else if ("ROUTE".equals(fields[0])) {
+                    // Optional, at most once immediately after a full UDP pair.
+                    if (!"ROUTE".equals(allowed)) throw new IllegalArgumentException();
+                    routes=new RouteStats(routes,fields);
+                    optional="P2P";
+                } else if ("P2P".equals(fields[0])) {
+                    if (!"P2P".equals(allowed)) throw new IllegalArgumentException();
+                    p2p=new P2PStats(p2p,fields);
                 } else if (fields.length==4 && fields[0].equals("STATS")) {
                     if (!udp) stats=new Stats(stats,fields);
                     else if (ready) pending=fields;

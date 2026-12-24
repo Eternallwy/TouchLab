@@ -12,11 +12,13 @@ struct VideoWireOrderTest {
         let bytes: [UInt8]
     }
 
-    static func packets(_ wire: VideoWire, _ data: Data, keyframe: Bool, includeParity: Bool = true) -> [Packet] {
+    static func packets(_ wire: VideoWire, _ data: Data, keyframe: Bool, includeParity: Bool = true,
+                        wide: Bool = false) -> [Packet] {
         let parts = (data.count-1)/strideBytes+1
         var packets = [Packet]()
         var stamp: UInt32?
-        let ok = wire.fragments(data,id:42,keyframe:keyframe,width:1920,height:1080,includeParity:includeParity) { packet,index,parity in
+        let ok = wire.fragments(data,id:42,keyframe:keyframe,width:1920,height:1080,
+                                includeParity:includeParity,widePrediction:wide) { packet,index,parity in
             guard let box = try? AES.GCM.SealedBox(combined:packet),
                   let plain = try? AES.GCM.open(box,using:wire.key) else { fatalError("分片未通过认证") }
             precondition(plain.count >= 40 && packet.count == plain.count+28)
@@ -146,7 +148,7 @@ struct VideoWireOrderTest {
         precondition(request(missing(1856,mark)) == nil && request(missing(1856,1)) != nil)
         print("PASS   补片只接受当前代际、近期回执、有效分组和至多 16 片")
         var state: UInt32 = 17
-        let frame = Data((0..<(49*strideBytes)).map { _ in
+        let frame = Data((0..<(120*strideBytes)).map { _ in
             state = state &* 1664525 &+ 1013904223
             return UInt8(state >> 24)
         })
@@ -183,6 +185,28 @@ struct VideoWireOrderTest {
                 precondition(!ok && seen == stop)
             }
         }
+        for parts in [25,26,31,32,40,48,56,63,64,65,72,80,88,95,96,97,120] {
+            let data = frame.prefix(parts*strideBytes-5)
+            let original = packets(wire,data,keyframe:false)
+            let fast = packets(wire,data,keyframe:false,wide:true)
+            let idr = packets(wire,data,keyframe:true,wide:true)
+            let ordered = packets(wire,data,keyframe:false,includeParity:false,wide:true)
+            precondition(ordered.map(\.index) == Array(0..<parts))
+            precondition(idr.map(\.index) == original.map(\.index) && idr.map(\.parity) == original.map(\.parity))
+            precondition(fast.count == original.count)
+            precondition(fast.lastIndex { !$0.parity }! < original.lastIndex { !$0.parity }!)
+            if parts <= 96 { precondition(fast.prefix(parts).allSatisfy { !$0.parity }) }
+            else { precondition(fast.firstIndex(where: \.parity) == 24) }
+            precondition(restore(fast,dropping:0..<0,size:data.count) == data)
+            if parts%8 == 0 && parts <= 96 {
+                // A full stripe must survive a burst that overlaps the
+                // boundary between the last data and the first parity.
+                for start in 0...parts {
+                    precondition(restore(fast,dropping:start..<(start+parts/8),size:data.count) == data)
+                }
+            }
+        }
+        print("PASS   大预测帧先交付数据，保留全部纠错，关键帧和有序路径不变")
         print("PASS   视频交错分片、非整字尾包、校验、连续丢包恢复与发送中断")
     }
 }

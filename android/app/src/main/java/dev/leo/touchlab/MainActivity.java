@@ -37,7 +37,9 @@ public final class MainActivity extends Activity {
     private LinearLayout page, codecList;
     private TextView summary, totals, events, trial, traceButton, touchStats;
     private TouchSurface surface;
-    private int tab;
+    private int tab = LIVE;
+    private boolean product = true;
+    private PairHome home;
     private boolean expanded, resumed;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable focusTimeout = () -> {
@@ -48,6 +50,8 @@ public final class MainActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         if (state!=null) {
+            product = state.getBoolean("product",true);
+            tab = product ? LIVE : 0;
             link.restoreDiagnostics(state);
             if (state.getBoolean("pairingPage")) tab=LIVE;
         }
@@ -65,6 +69,7 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("pairingPage",tab==LIVE);
+        state.putBoolean("product",product);
         link.saveDiagnostics(state);
     }
     @Override public void onMultiWindowModeChanged(boolean inMultiWindowMode, Configuration config) {
@@ -112,6 +117,7 @@ public final class MainActivity extends Activity {
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
         ui.removeCallbacks(focusTimeout);
+        if (link.desktop != null) link.desktop.focusChanged(focus);
         if (focus) {
             bars();
             if (tab == LIVE && surface != null) surface.invalidate();
@@ -127,11 +133,18 @@ public final class MainActivity extends Activity {
         }
     }
     @Override public void onBackPressed() {
+        if (product) {
+            if (link.desktop != null) link.desktop.back();
+            else if (home == null || !home.back()) super.onBackPressed();
+            return;
+        }
         if (expanded && tab == LIVE) endLive("按返回键结束连接。");
         else if (expanded || tab != 0) select(0,false);
-        else super.onBackPressed();
+        else { product = true; tab = LIVE; render(); }
     }
 
+    void openLab() { select(0,false); }
+    void productStatus(String message) { if (home != null) home.status(message); }
     void hideKeyboard() {
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(page.getWindowToken(),0);
     }
@@ -152,6 +165,7 @@ public final class MainActivity extends Activity {
     }
     void refreshLive(boolean interrupt) {
         if (surface == null || tab != LIVE) return;
+        if (link.desktop != null) link.desktop.connectionChanged();
         if (interrupt) {
             surface.interrupt(link.lastAck);
             if (link.recoveredUntil!=0)
@@ -162,12 +176,14 @@ public final class MainActivity extends Activity {
     void endLive(String reason) {
         if (tab != LIVE) return;
         ui.removeCallbacks(focusTimeout);
+        boolean paired = link.active();
         if (surface != null) surface.interrupt(reason);
         link.close(reason);
         if (expanded) {
             expanded = false;
             render();
         }
+        if (home != null && paired) home.ended(reason);
     }
     @Override public void dump(String prefix, java.io.FileDescriptor fd, java.io.PrintWriter writer, String[] args) {
         if (args!=null && args.length==1 && "touchlab-stats".equals(args[0])) {
@@ -228,11 +244,14 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController ctl = getWindow().getInsetsController();
             if (ctl == null) return;
+            int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            ctl.setSystemBarsAppearance(product ? 0 : light,light);
             ctl.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
             if (expanded) ctl.hide(WindowInsets.Type.systemBars());
             else ctl.show(WindowInsets.Type.systemBars());
         } else {
-            int flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            int flags = product ? 0 : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
             if (expanded) flags |= View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                     | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                     | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
@@ -251,6 +270,7 @@ public final class MainActivity extends Activity {
         if (tab == 1 || tab == LIVE) hideKeyboard();
         if (tab == 1) ime.stop();
         if (tab == LIVE) link.close("已离开实时手势页面。");
+        product = false;
         tab = which;
         expanded = full;
         probing = full && probe;
@@ -300,12 +320,16 @@ public final class MainActivity extends Activity {
         return t;
     }
     private void render() {
-        if (tab==LIVE && expanded) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        home = null;
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+                | (expanded && product ? WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+                : WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE));
+        if (product || tab==LIVE && expanded) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
         boolean wide = getResources().getConfiguration().screenWidthDp >= 780;
         int pad = wide ? 24 : 12;
         page = stack(false);
-        page.setBackgroundColor(expanded && tab==LIVE ? Color.BLACK : expanded ? WHITE : BG);
+        page.setBackgroundColor(product ? PadStyle.BG : expanded && tab==LIVE ? Color.BLACK : expanded ? WHITE : BG);
         page.setFocusableInTouchMode(true);
         page.requestFocus();
         if (Build.VERSION.SDK_INT >= 30) {
@@ -326,6 +350,9 @@ public final class MainActivity extends Activity {
             else surface = new TouchSurface(this,probing ? audit.engine : gestures,true,
                         () -> select(0,false),() -> {},probing ? audit : null);
             place(page,tab==LIVE ? link.fullScreen(surface) : surface,FILL,0,1,0);
+        } else if (product) {
+            home = new PairHome(this,link);
+            place(page,home,FILL,0,1,0);
         } else {
             LinearLayout wrap = stack(false);
             wrap.setPadding(dp(pad),dp(10),dp(pad),dp(12));
@@ -335,7 +362,7 @@ public final class MainActivity extends Activity {
             logo.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));
             header.addView(logo,dp(36),dp(36));
             gap(header,10);
-            TextView title = label(wide ? "触界 · 手势实验室  v0.1.41" : "触界  v0.1.41",wide?18:16,INK,true);
+            TextView title = label(wide ? "触界 · 手势实验室  v0.2.0" : "触界  v0.2.0",wide?18:16,INK,true);
             place(header,title,0,AUTO,1,0);
             LinearLayout tabs = stack(true);
             String[] names = {"触点","输入法","解码器","实时手势"};
@@ -492,7 +519,7 @@ public final class MainActivity extends Activity {
                 + "\n系统构建 "+Build.DISPLAY+"    百度输入法小米版 "+version;
     }
     private void saveReport() {
-        StringBuilder data = new StringBuilder("触界 · 手势实验室  0.1.41\n").append(device());
+        StringBuilder data = new StringBuilder("触界 · 手势实验室  0.2.0\n").append(device());
         data.append("\n\n一、触点\n").append(gestures.report())
                 .append(audit.report())
                 .append(link.report())
@@ -521,7 +548,10 @@ public final class MainActivity extends Activity {
     @Override protected void onActivityResult(int code,int result,Intent data) {
         super.onActivityResult(code,result,data);
         if (code == SCAN) {
-            if (tab == LIVE && !expanded)
+            if (home != null) {
+                if (result == PairScanner.DENIED) home.fail("需要相机权限","请允许触界使用相机后重新扫码。");
+                else home.scanned(result == RESULT_OK && data != null ? PairScanner.result(data) : null);
+            } else if (tab == LIVE && !expanded)
                 link.scanned(result == RESULT_OK && data != null ? PairScanner.result(data) : null);
             return;
         }

@@ -85,11 +85,19 @@ final class LiveWire {
         final boolean live;
         final long client, seq, ack;
         final Pointer pointer;
+        final int swipeEpoch;
         Frame(int type, int axis, boolean live, long client, long seq, long ack, int stroke, int position) {
             this(type,axis,live,client,seq,ack,stroke,position,null);
         }
         Frame(int type, int axis, boolean live, long client, long seq, long ack, int stroke, int position,
               Pointer pointer) {
+            this(type,axis,live,client,seq,ack,stroke,position,pointer,0);
+        }
+        Frame(int type, int axis, boolean live, long client, long seq, long ack, int stroke, int position,
+              Pointer pointer, int swipeEpoch) {
+            if (swipeEpoch < 0 || (swipeEpoch != 0 && (pointer != null || type < ACTIVE || type > CANCEL
+                    || stroke <= 0 || ack <= 0 || axis < 1 || axis > 2))) throw new IllegalArgumentException();
+            this.swipeEpoch = swipeEpoch;
             this.type = type;
             this.axis = axis;
             this.live = live;
@@ -122,12 +130,14 @@ final class LiveWire {
         byte[] nonce = new byte[IV_SIZE];
         random.nextBytes(nonce);
         Pointer p = f.pointer;
-        ByteBuffer clear = ByteBuffer.allocate(p == null ? 40 : 60).putInt(MAGIC).put((byte)f.type).put((byte)f.axis)
-                .put((byte)(f.live ? 1 : 0)).put((byte)0).putLong(f.client).putLong(f.seq)
+        boolean extended = p != null || f.swipeEpoch != 0;
+        ByteBuffer clear = ByteBuffer.allocate(extended ? 60 : 40).putInt(MAGIC).put((byte)f.type).put((byte)f.axis)
+                .put((byte)(f.live ? 1 : 0)).put((byte)(f.swipeEpoch == 0 ? 0 : 1)).putLong(f.client).putLong(f.seq)
                 .putLong(f.ack).putInt(f.stroke).putInt(f.position);
         if (p != null) clear.putInt(p.epoch).putInt(p.x).putInt(p.y).putInt(p.u).putInt(p.v);
+        else if (f.swipeEpoch != 0) clear.putInt(f.swipeEpoch).putLong(0).putLong(0);
         encrypt.init(Cipher.ENCRYPT_MODE,key,new GCMParameterSpec(TAG_BITS,nonce));
-        return ByteBuffer.allocate(p == null ? SIZE : POINTER_SIZE).put(nonce).put(encrypt.doFinal(clear.array())).array();
+        return ByteBuffer.allocate(extended ? POINTER_SIZE : SIZE).put(nonce).put(encrypt.doFinal(clear.array())).array();
     }
 
     Frame open(byte[] data, int size) throws GeneralSecurityException {
@@ -143,9 +153,16 @@ final class LiveWire {
         int type = b.get(), axis = b.get(), live = b.get(), reserved = b.get();
         long client = b.getLong(), seq = b.getLong(), ack = b.getLong();
         int stroke = b.getInt(), position = b.getInt();
-        if (reserved != 0 || live < 0 || live > 1 || client <= 0 || seq <= 0 || ack < 0
+        if (live < 0 || live > 1 || client <= 0 || seq <= 0 || ack < 0
                 || stroke < 0 || axis < 0 || position < -SCALE || position > SCALE)
             return null;
+        if (reserved == 1 && size == POINTER_SIZE && type >= ACTIVE && type <= CANCEL
+                && stroke > 0 && ack > 0 && axis >= 1 && axis <= 2) {
+            int epoch = b.getInt();
+            if (epoch <= 0 || b.getLong() != 0 || b.getLong() != 0) return null;
+            return new Frame(type,axis,live==1,client,seq,ack,stroke,position,null,epoch);
+        }
+        if (reserved != 0) return null;
         boolean pointer = type >= POINTER_ACTIVE && type <= POINTER_CANCEL;
         if (pointer != (size == POINTER_SIZE)) return null;
         if (pointer) {
@@ -154,7 +171,8 @@ final class LiveWire {
                     b.getInt()/(float)SCALE,b.getInt()/(float)SCALE);
             return p == null ? null : new Frame(type,axis,live==1,client,seq,ack,stroke,0,p);
         }
-        if (axis > 2) return null;
+        if (axis > 2 && !(axis == 3 && (type == READY || type == READY_FINISHED || type == READY_SEALED)))
+            return null;
         return new Frame(type,axis,live == 1,client,seq,ack,stroke,position);
     }
 }

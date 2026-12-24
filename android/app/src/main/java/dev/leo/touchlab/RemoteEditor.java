@@ -1,0 +1,245 @@
+package dev.leo.touchlab;
+
+import android.annotation.TargetApi;
+import android.content.Context;
+import android.graphics.Color;
+import android.os.Build;
+import android.os.SystemClock;
+import android.text.Editable;
+import android.text.InputType;
+import android.view.KeyEvent;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputConnectionWrapper;
+import android.view.inputmethod.InputMethodManager;
+import android.view.inputmethod.TextAttribute;
+import android.widget.EditText;
+
+/** Ephemeral editor for one verified target. There is no remote document copy. */
+final class RemoteEditor extends EditText {
+    private final ImeCommit commit;
+    private final ImeCommit.Sink sink;
+    private boolean attached = true;
+    private int connection;
+    private final Runnable forgetEcho = () -> commitForget();
+    private void commitForget() { commit.forget(); }
+
+    RemoteEditor(Context context,boolean multiline,ImeCommit.Sink sink) {
+        super(context);
+        this.sink = sink;
+        commit = new ImeCommit(multiline,sink);
+        setSaveEnabled(false);
+        setImportantForAutofill(IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        if (Build.VERSION.SDK_INT >= 29)
+            setImportantForContentCapture(IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
+        setInputType(InputType.TYPE_CLASS_TEXT | (multiline ? InputType.TYPE_TEXT_FLAG_MULTI_LINE : 0));
+        setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN
+                | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+                | (multiline ? EditorInfo.IME_ACTION_NONE : EditorInfo.IME_ACTION_DONE));
+        setMaxLines(1);
+        setLongClickable(false);
+        setBackgroundColor(Color.TRANSPARENT);
+        setTextColor(PadStyle.INK);
+        setHint("使用平板输入法");
+        setHintTextColor(PadStyle.MUTED);
+        setTextSize(16);
+        setFocusableInTouchMode(true);
+        setContentDescription("向 Mac 输入");
+    }
+
+    void show() {
+        requestFocus();
+        post(() -> {
+            if (attached && hasFocus() && isAttachedToWindow())
+                getContext().getSystemService(InputMethodManager.class).showSoftInput(this,0);
+        });
+    }
+
+    void revoke() {
+        if (!attached) return;
+        attached = false;
+        ++connection;
+        commit.revoke();
+        removeCallbacks(forgetEcho);
+        getText().clear();
+        getContext().getSystemService(InputMethodManager.class).hideSoftInputFromWindow(getWindowToken(),0);
+        clearFocus();
+    }
+
+    private void flush() {
+        if (!attached || !commit.available()) return;
+        Editable text = getText();
+        if (text.length() == 0 || BaseInputConnection.getComposingSpanStart(text) >= 0) return;
+        String value = text.toString();
+        text.clear();
+        getContext().getSystemService(InputMethodManager.class).updateSelection(this,0,0,-1,-1);
+        commit.commit(value,SystemClock.uptimeMillis());
+        removeCallbacks(forgetEcho);
+        postDelayed(forgetEcho,41);
+    }
+
+    @Override public boolean onTextContextMenuItem(int id) { return false; }
+    @Override public boolean onKeyPreIme(int keyCode, KeyEvent event) {
+        if (attached && keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
+            sink.dismiss();
+            return true;
+        }
+        return super.onKeyPreIme(keyCode,event);
+    }
+
+    // Hardware keys are handled by this editor only while focused. The remote
+    // peer never sees local system shortcuts, keyboard suggestions or rich data.
+    @Override public boolean onKeyDown(int code,KeyEvent event) {
+        if (!attached || !hasFocus()) return super.onKeyDown(code,event);
+        if (!event.isCtrlPressed() && !event.isAltPressed() && !event.isMetaPressed() && getText().length() == 0) {
+            long now = SystemClock.uptimeMillis();
+            if (code == KeyEvent.KEYCODE_DEL) { commit.backspace(now,false); return true; }
+            if (code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                commit.enter(now,false);
+                return true;
+            }
+            int cp = event.getUnicodeChar();
+            if (cp > 0 && Character.isValidCodePoint(cp)) {
+                commit.commit(new String(Character.toChars(cp)),now);
+                return true;
+            }
+        }
+        boolean result = super.onKeyDown(code,event);
+        flush();
+        return result;
+    }
+
+    @Override public InputConnection onCreateInputConnection(EditorInfo attrs) {
+        if (!attached) return null;
+        InputConnection base = super.onCreateInputConnection(attrs);
+        if (base == null) return null;
+        int serial = ++connection;
+        if (Build.VERSION.SDK_INT >= 34) return new Modern34(base,serial);
+        if (Build.VERSION.SDK_INT >= 33) return new Modern33(base,serial);
+        return new Bound(base,serial);
+    }
+
+    private class Bound extends InputConnectionWrapper {
+        private final int serial;
+        Bound(InputConnection base,int serial) { super(base,false); this.serial = serial; }
+        boolean current() { return attached && connection == serial && hasFocus() && hasWindowFocus(); }
+        @Override public boolean beginBatchEdit() {
+            if (!current()) return false;
+            boolean started = super.beginBatchEdit();
+            if (started) commit.begin();
+            return started;
+        }
+        @Override public boolean endBatchEdit() {
+            if (!current()) return false;
+            boolean result = super.endBatchEdit();
+            commit.end();
+            flush();
+            return result;
+        }
+        @Override public boolean setComposingText(CharSequence text,int pos) {
+            return current() && text != null && super.setComposingText(text,pos);
+        }
+        @Override public boolean setComposingRegion(int a,int b) {
+            return current() && super.setComposingRegion(a,b);
+        }
+        @Override public boolean finishComposingText() {
+            if (!current()) return false;
+            boolean result = super.finishComposingText();
+            flush();
+            return result;
+        }
+        @Override public boolean commitText(CharSequence text,int pos) {
+            if (!current() || text == null) return false;
+            boolean result = super.commitText(text,pos);
+            flush();
+            return result;
+        }
+
+        @Override public boolean deleteSurroundingText(int before,int after) {
+            return delete(before,after,false);
+        }
+        @Override public boolean deleteSurroundingTextInCodePoints(int before,int after) {
+            return delete(before,after,true);
+        }
+        private boolean delete(int before,int after,boolean points) {
+            if (!current() || before < 0 || after < 0) return false;
+            Editable local = getText();
+            if (local.length() == 0) {
+                if (before == 1 && after == 0) {
+                    commit.backspace(SystemClock.uptimeMillis(),false);
+                    return true;
+                }
+                return before == 0 && after == 0;
+            }
+            // Never cross the edge of an in-progress local word and delete text on the Mac.
+            int length = local.length();
+            boolean result = points ? super.deleteSurroundingTextInCodePoints(before,after)
+                    : super.deleteSurroundingText(before,after);
+            if (before == 1 && after == 0 && local.length() == length
+                    && BaseInputConnection.getComposingSpanStart(local) == 0
+                    && BaseInputConnection.getComposingSpanEnd(local) == length) {
+                int cut = Character.offsetByCodePoints(local,length,-1);
+                return super.setComposingText(local.subSequence(0,cut).toString(),1);
+            }
+            return result;
+        }
+
+        @Override public boolean performEditorAction(int action) {
+            if (!current()) return false;
+            if (getText().length() > 0) return finishComposingText();
+            if (action == EditorInfo.IME_ACTION_NONE || action == EditorInfo.IME_ACTION_UNSPECIFIED)
+                commit.enter(SystemClock.uptimeMillis(),true);
+            else sink.dismiss();
+            return true;
+        }
+
+        @Override public boolean sendKeyEvent(KeyEvent event) {
+            if (!current()) return false;
+            if (event.getAction() != KeyEvent.ACTION_DOWN) return true;
+            if (event.isAltPressed() || event.isCtrlPressed() || event.isMetaPressed()) return false;
+            long now = SystemClock.uptimeMillis();
+            switch (event.getKeyCode()) {
+                case KeyEvent.KEYCODE_DEL:
+                    if (getText().length() > 0) return delete(1,0,true);
+                    commit.backspace(now,true);
+                    return true;
+                case KeyEvent.KEYCODE_ENTER:
+                case KeyEvent.KEYCODE_NUMPAD_ENTER:
+                    if (getText().length() > 0) return finishComposingText();
+                    commit.enter(now,true);
+                    return true;
+                default:
+                    int cp = event.getUnicodeChar();
+                    if (cp <= 0 || !Character.isValidCodePoint(cp)) return false;
+                    return commit.suppress(cp,now) || commitText(new String(Character.toChars(cp)),1);
+            }
+        }
+    }
+
+    @TargetApi(33)
+    private class Modern33 extends Bound {
+        Modern33(InputConnection base,int serial) { super(base,serial); }
+        @Override public boolean setComposingText(CharSequence text,int pos,TextAttribute attributes) {
+            return setComposingText(text,pos);
+        }
+        @Override public boolean setComposingRegion(int a,int b,TextAttribute attrs) {
+            return setComposingRegion(a,b);
+        }
+        @Override public boolean commitText(CharSequence text,int pos,TextAttribute attrs) {
+            return commitText(text,pos);
+        }
+    }
+
+    @TargetApi(34)
+    private final class Modern34 extends Modern33 {
+        Modern34(InputConnection base,int serial) { super(base,serial); }
+        @Override public boolean replaceText(int start,int end,CharSequence text,int pos,TextAttribute attrs) {
+            if (!current() || start < 0 || end < start || end > getText().length() || text == null)
+                return false;
+            boolean result = super.replaceText(start,end,text,pos,attrs);
+            flush();
+            return result;
+        }
+    }
+}

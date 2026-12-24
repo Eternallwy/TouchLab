@@ -4,10 +4,41 @@ import Combine
 
 @main struct TestMain {
     @MainActor private static func checkTablet(_ check: (Bool,String) -> Void) {
+        var paced = TabletDisplayPacer()
+        check(paced.immediate(0.1,after:0,at:1), "first sample delayed")
+        check(!paced.immediate(0.3,after:0.1,at:1.001) && !paced.immediate(0.2,after:0.1,at:1.003),
+              "sent a sub-frame burst")
+        check(paced.tick(at:1.008) == 0.2 && paced.tick(at:1.009) == nil, "lost reversal or repeated update")
+        check(!paced.immediate(0.45,after:0.2,at:1.010) && paced.immediate(0.5,after:0.2,at:1.015)
+              && paced.tick(at:1.016) == nil, "stale position overtook newer input")
+        check(!paced.immediate(0.7,after:0.5,at:1.017) && paced.tick(at:1.038) == nil, "played delayed input")
+        check(paced.immediate(-0.2,after:0,at:2) && !paced.immediate(-0.3,after:-0.2,at:2.002), "negative progress lost")
+        paced = TabletDisplayPacer()
+        check(paced.tick(at:2.008) == nil, "pending sample survived retirement")
+        for sign in [-1.0,1.0] {
+            paced = TabletDisplayPacer()
+            let posted = sign*0.2
+            check(paced.immediate(posted,after:0,at:3)
+                  && !paced.immediate(sign*0.4,after:posted,at:3.002), "expected a pending move")
+            check(paced.immediate(posted,after:posted,at:3.004) && !paced.waiting
+                  && paced.tick(at:3.005) == nil, "a return to the posted position consumed a refresh")
+            check(paced.immediate(sign*0.3,after:posted,at:3.006), "empty refresh delayed real motion")
+        }
         let pad = Session(preflightGesture: { false }, requestGesture: {
             fatalError("remote input requested permission")
         })
         let zero = CGPoint.zero
+        let left = CGRect(x:-1921,y:-181,width:1921,height:1081)
+        let right = CGRect(x:0,y:0,width:1512,height:982)
+        check(!pad.tablet(.begin,0,vertical:false,target:.null), "invalid screen accepted")
+        check(pad.tablet(.begin,0.1,vertical:false,target:left), "targeted horizontal begin")
+        check(pad.tablet(.update,0.9,vertical:false), "targeted horizontal sample")
+        check(!pad.tablet(.end,1,vertical:false,target:right) && !pad.running,
+              "gesture migrated to another screen")
+        check(pad.tablet(.begin,0,vertical:true,target:left) &&
+              pad.tablet(.update,-0.7,vertical:true,target:left) &&
+              pad.tablet(.end,-0.8,vertical:true), "targeted vertical release")
+        check(tl_swipe_at(1,1,0,0,0,.nan,100) == 1, "invalid global point accepted")
         check(!pad.tablet(.update,0.7,vertical:false) && !pad.tablet(.end,1,vertical:false), "unmatched packet")
         check(!pad.tablet(.begin,.nan,vertical:false) && !pad.running, "invalid start")
         for vertical in [false,true] {

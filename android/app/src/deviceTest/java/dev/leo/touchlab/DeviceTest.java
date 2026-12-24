@@ -24,7 +24,7 @@ public final class DeviceTest extends Instrumentation {
     private int bridge;
     private String source;
     private String mode;
-    private boolean outage, network, stream;
+    private boolean outage, network, stream, product;
     private MainActivity host;
     private LivePanel panel;
     private MeshSession mesh;
@@ -39,6 +39,7 @@ public final class DeviceTest extends Instrumentation {
         outage="1".equals(args.getString("outage"));
         network="true".equals(args.getString("network"));
         stream="true".equals(args.getString("stream"));
+        product="true".equals(args.getString("product"));
         start();
     }
 
@@ -123,6 +124,20 @@ public final class DeviceTest extends Instrumentation {
         String stage="invite";
         String failure="";
         try {
+            if (product) {
+                stage="local-product";
+                if (!SELF.equals(getTargetContext().getPackageName()) || stream || network || bridge != 0)
+                    throw new IllegalArgumentException();
+                ProductDeviceTest.parser();
+                events.append("PAD_LOCAL parser=ok\n");
+                stage="editor";
+                startActivitySync(new android.content.Intent(getTargetContext(),MainActivity.class)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
+                if (!resumed.await(5,TimeUnit.SECONDS)) throw new IllegalStateException();
+                await(host::hasWindowFocus,4000,stage);
+                runOnMainSync(() -> complete = ProductDeviceTest.editor(host,events));
+                return;
+            }
             String pairing=invite();
             if (stream) {
                 stage="stream";

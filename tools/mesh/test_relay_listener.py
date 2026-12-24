@@ -102,6 +102,61 @@ class Forwarding(unittest.TestCase):
         self.assertIsNotNone(self.relay.forward(pack(1, 1, 701, bytes(68)), HOST, 1))
         self.assertIsNotNone(self.relay.forward(pack(1, 2, 702, data), HOST, 1.2))
 
+    def test_pad_repairs_only_recent_verified_video_once(self):
+        self.link()
+        retries = []
+        data = bytes(range(90))
+        self.relay.forward(pack(1, 1, 4, bytes(68)), HOST, 1)
+        video = self.relay.forward(pack(1, 2, 5, data), HOST, 1)
+        self.relay.forward(pack(1, 2, 6, data), HOST, 1)
+        request = pack(2, 5, 3, struct.pack('!QQ', 4, 3))
+        for invalid in (pack(2, 5, 3, struct.pack('!QQ', 4, 511)),
+                        pack(2, 5, 3, struct.pack('!QQ', 0, 32)),
+                        pack(2, 5, 3, struct.pack('!QQ', (1<<64)-1, 3)),
+                        pack(2, 5, 3, struct.pack('!QQ', 4, 3), KEY[1])):
+            self.relay.forward(invalid, PAD, 1.01, retries)
+        self.relay.forward(request, HOST, 1.02, retries)
+        self.assertFalse(retries)
+        self.assertIsNone(self.relay.forward(request, PAD, 1.05, retries))
+        self.assertEqual(retries, [video])
+        self.relay.forward(request, PAD, 1.06, retries)
+        self.relay.forward(pack(2, 5, 4, struct.pack('!QQ', 5, 1)), PAD, 1.07, retries)
+        self.relay.forward(pack(2, 5, 5, struct.pack('!QQ', 6, 1)), PAD, 1.11, retries)
+        self.assertEqual(retries, [video])
+        self.assertEqual((self.relay.asked, self.relay.hits), (4, 1))
+        self.assertEqual(self.relay.cache.size, 0)
+
+    def test_cache_budget_and_rebinding(self):
+        self.link()
+        for i in range(4, 440):
+            self.relay.forward(pack(1, 2, i, bytes(1188)), HOST, 1)
+        self.assertLessEqual(self.relay.cache.size, listener.CACHE_BYTES)
+        self.assertLessEqual(len(self.relay.cache.items), listener.CACHE_PACKETS)
+        self.assertNotIn(4, self.relay.cache.items)
+        responses = []
+        for n in range(3):
+            self.relay.forward(pack(2, 5, n+3, struct.pack('!QQ', 100+8*n, 255)), PAD, 1.01, responses)
+        self.assertEqual(len(responses), 16)
+        self.relay.forward(pack(2, 3, 99, TOKEN_B), ('127.0.0.1', 9999), 6)
+        self.assertEqual(self.relay.cache.size, 0)
+
+    def test_feedback_beats_video_without_delaying_next_batch(self):
+        self.link()
+        sock, loop = Mock(), Mock()
+        loop.time.return_value = 1
+        sock.recvfrom.side_effect = [
+            (pack(1, 2, 4, bytes(120)), HOST), (pack(1, 2, 5, bytes(90)), HOST),
+            (pack(2, 2, 3, bytes(68)), PAD), (pack(2, 1, 4, bytes(88)), PAD), BlockingIOError()]
+        sock.sendto.side_effect = lambda data, addr: len(data)
+        listener.serve_datagrams(loop, sock, self.relay)
+        self.assertEqual([call.args[0][4:6] for call in sock.sendto.call_args_list],
+                         [bytes([2,2]), bytes([2,1]), bytes([1,2]), bytes([1,2])])
+        self.assertEqual(self.relay.promoted, 2)
+        sock.recvfrom.side_effect = [(pack(2, 5, 5, struct.pack('!QQ', 4, 1)), PAD), BlockingIOError()]
+        listener.serve_datagrams(loop, sock, self.relay)
+        self.assertEqual(sock.sendto.call_args_list[2], sock.sendto.call_args_list[-1])
+        self.assertEqual(self.relay.repaired, 1)
+
     def test_flow_gaps_receives_and_send_failures(self):
         self.link()
         loop, sock = Mock(), Mock()
@@ -110,14 +165,15 @@ class Forwarding(unittest.TestCase):
                                      (pack(2, 4, 3, TOKEN_A), PAD),
                                      (pack(1, 2, 5, bytes(1188)), HOST),
                                      (pack(2, 1, 4, bytes(88)), PAD), BlockingIOError()]
-        loop.time.side_effect = [1.1, 1.2, 1.3, 1.45, 1.6, 1.65]
-        sock.sendto.side_effect = [46, 46, BlockingIOError(), 118]
+        loop.time.side_effect = [1.1, 1.2, 1.3, 1.45, 1.6, 1.65, 1.651]
+        sock.sendto.side_effect = [46, 46, 118, BlockingIOError()]
         with patch.object(listener.os, 'write') as write:
             self.relay.report(1)  # Discard the tick containing the final handshake.
             write.reset_mock()
             listener.serve_datagrams(loop, sock, self.relay)
             self.relay.report(1)
-            write.assert_called_once_with(1, b'UDP_FLOW 500 1050 2 2 46 164 1\n')
+            write.assert_called_once_with(1, b'UDP_FLOW 500 1050 2 2 46 164 1\n'
+                                         b'UDP_EDGE 0 0 0 0 0 0 0 0 0 0 1 551000\n')
             self.relay.report(1)
             write.assert_called_once()
             self.relay.forward(pack(1, 3, 6, TOKEN_B), HOST, 3.85)
@@ -225,6 +281,8 @@ class Listener(unittest.IsolatedAsyncioTestCase):
                                  pack(1, 2, 4, bytes(1188), KEY[2]))
                 self.assertEqual(await asyncio.wait_for(proc.stdout.readline(), 2),
                                  b'UDP_FLOW 0 0 1 1 1218 46 0\n')
+                self.assertRegex(await asyncio.wait_for(proc.stdout.readline(), 2),
+                                 rb'^UDP_EDGE(?: [0-9]+){12}\n$')
             proc.stdin.write(b'!')
             await asyncio.wait_for(proc.wait(), 2)
         with socket.socket(type=socket.SOCK_DGRAM) as sock:

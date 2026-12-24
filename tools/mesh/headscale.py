@@ -99,16 +99,19 @@ def allowed_stun(value):
     return str(ip)==value and any(ip in net for net in STUN_NETS)
 
 
-async def discover_stun():
+async def discover_stun(*, backup=False):
     try:
         records = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
             STUN_NAME, 3478, family=socket.AF_INET, type=socket.SOCK_DGRAM), 3)
     except (OSError, asyncio.TimeoutError):
-        return None
-    return next((addr[0] for *_,addr in records if allowed_stun(addr[0])), None)
+        return ()
+    # Take at most two distinct answers from the same lookup. Both clients
+    # receive the pinned values, with no resolver or new hosts on the tablet.
+    addresses = dict.fromkeys(addr[0] for *_,addr in records if allowed_stun(addr[0]))
+    return tuple(addresses)[:2 if backup else 1]
 
 
-def settings(home,relay=None,*,endpoint=False,hostname=None,stun_ipv4=None):
+def settings(home,relay=None,*,endpoint=False,hostname=None,stun_ipv4=()):
     # Do not let ambient HEADSCALE_* variables select an external DB or CLI.
     env = dict(PATH='/usr/bin:/bin',HOME=str(home),TMPDIR=str(home))
     with closing(socket.socket()) as tcp, closing(socket.socket(type=socket.SOCK_DGRAM)) as udp:
@@ -141,10 +144,15 @@ def settings(home,relay=None,*,endpoint=False,hostname=None,stun_ipv4=None):
                   nodes=[dict(name='999a',regionid=999,hostname=addr if hostname=='ip' else hostname or addr,ipv4=addr,ipv6='none',
                               derpport=relay_port,stunport=-1 if relay else stun,
                               certname='sha256-raw:'+fingerprint)])
-    if stun_ipv4 is not None:
-        require(endpoint and hostname and allowed_stun(stun_ipv4),'invalid STUN-only address')
-        region['nodes'].append(dict(name='999stun',regionid=999,hostname=STUN_NAME,
-            ipv4=stun_ipv4,ipv6='none',stunport=3478,stunonly=True))
+    # A standalone STUN-only region could be selected as tsnet's home DERP.
+    # Keep a single region with its pinned TLS node first. Netcheck rotates
+    # through the STUN addresses on retries until the first reply arrives.
+    require(len(stun_ipv4)<=2 and len(set(stun_ipv4))==len(stun_ipv4) and
+            (len(stun_ipv4)<2 or hostname=='ip'), 'invalid STUN-only addresses')
+    for name_id,ip in zip(('999stun','999stun2'),stun_ipv4):
+        require(endpoint and hostname and allowed_stun(ip),'invalid STUN-only address')
+        region['nodes'].append(dict(name=name_id,regionid=999,hostname=STUN_NAME,
+            ipv4=ip,ipv6='none',stunport=3478,stunonly=True))
     (home/'derp.yaml').write_text("regions:\n  999: "+json.dumps(region)+"\n")
     config = dict(
         server_url=f'https://{addr}:{relay_port}' if endpoint else f'https://{LOOP}:{port}',
@@ -376,6 +384,12 @@ async def stop(proc):
     await proc.wait()
 
 
+def enrollment_ttls(supervised):
+    # The Mac has five minutes to start, plus launch and registration.
+    # Only the tablet needs another two minutes for the invitation.
+    return (360, 480) if supervised else (300, 300)
+
+
 def command_env(home,control,host,pad,device,hostname=None):
     env = dict(PATH=os.environ['PATH'],LANG='en_US.UTF-8',TMPDIR=os.environ.get('TMPDIR','/private/tmp'),
                TOUCHLAB_CONTROL_URL=f'http://{LOOP}:{control}')
@@ -398,7 +412,7 @@ def command_env(home,control,host,pad,device,hostname=None):
     return env
 
 
-async def run(exe,home,command,outage,device=None,front=None,*,advertise=None,proxy_port=None,origin=None,hostname=None,test_rate=None,pad_preflight=False,enable_udp=None):
+async def run(exe,home,command,outage,device=None,front=None,*,advertise=None,proxy_port=None,origin=None,hostname=None,test_rate=None,pad_preflight=False,enable_udp=None,relay_bps=None):
     require((device is None)==(front is None) and not (device and outage),'无效的测试模式')
     endpoint = bool(device and device[2].startswith('wan-'))
     if advertise:
@@ -411,9 +425,12 @@ async def run(exe,home,command,outage,device=None,front=None,*,advertise=None,pr
     if pad_preflight:
         require(advertise and hostname and device[2]=='wan-auto' and (hostname=='ip' or advertise[1]==443),
                 'Pad preflight requires automatic routing over TLS 443')
-    stun_ipv4 = None
+    stun_ipv4 = ()
     if advertise and hostname and device[2] == 'wan-auto':
-        stun_ipv4 = await discover_stun()
+        # Older helpers reject a third map node. Opt in only for paired
+        # trials with the updated clients and the self-hosted UDP relay.
+        backup = bool(enable_udp) and os.environ.get('TOUCHLAB_P2P_STATS')=='1'
+        stun_ipv4 = await discover_stun(backup=backup)
         print('TL_PHASE stun-configured' if stun_ipv4 else 'TL_PHASE stun-unavailable',flush=True)
     env,tls,port,stun = settings(home,entry,endpoint=endpoint,hostname=hostname,stun_ipv4=stun_ipv4)
     args = [exe,'-c',home/'config.yaml']
@@ -466,13 +483,19 @@ async def run(exe,home,command,outage,device=None,front=None,*,advertise=None,pr
                         raise RuntimeError('Pad 无法通过本轮 TLS 预检，未生成配对凭据。')
             user = cli('users','create','touchlab')
             require(str(user['id']).isdigit(),'无法读取试验用户编号')
-            def auth():
-                item = cli('preauthkeys','create','--user',str(user['id']),'--expiration','5m','--ephemeral')
+            is_app = bool(advertise and command and Path(command[0]).name == 'TouchLab')
+            def auth(seconds):
+                item = cli('preauthkeys','create','--user',str(user['id']),'--expiration',f'{seconds}s','--ephemeral')
                 require(not item.get('reusable') and item.get('ephemeral') and item.get('key'),
                         '未能确认临时单次注册密钥')
                 return item['key']
-            host,pad = auth(),auth()
+            host_ttl, pad_ttl = enrollment_ttls(is_app)
+            host = auth(host_ttl)
+            issued = asyncio.get_running_loop().time()
+            pad = auth(pad_ttl)
             require(host!=pad,'试验密钥重复')
+            if is_app:
+                print('TL_PHASE enrollment-issued',flush=True)
             relay = (f'TLS DERP {device[0]}:{front.getsockname()[1]} · STUN 不对外发布'
                      if device else f'TLS DERP {port} · STUN {stun}')
             label = f'控制与中继共用 TLS {device[0]}:{control}' if endpoint else f'本机控制面 {control} · {relay}'
@@ -487,10 +510,13 @@ async def run(exe,home,command,outage,device=None,front=None,*,advertise=None,pr
             child_env = command_env(home,control,host,pad,device,'udp' if enable_udp else hostname)
             if advertise and proxy_port:
                 child_env.update(TOUCHLAB_ORIGIN_PORT=str(origin.getsockname()[1]),TOUCHLAB_PROXY_PORT=str(proxy_port))
-            is_app=advertise and Path(command[0]).name=='TouchLab'
             if is_app:
+                if enable_udp and relay_bps is not None:
+                    child_env['TOUCHLAB_RELAY_VIDEO_BPS'] = str(relay_bps)
+                    print('TL_PHASE relay-bps',relay_bps,flush=True)
                 from mac_app import launch
-                return await launch(command[0],child_env)
+                # Reserve the full QR lifetime and the tablet's join timeout.
+                return await launch(command[0],child_env,register_by=issued+pad_ttl-120-18)
             child = await asyncio.create_subprocess_exec(*command,env=child_env,start_new_session=True,
                                 stdin=asyncio.subprocess.PIPE if outage else None,
                                 stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.STDOUT)

@@ -321,10 +321,12 @@ final class VideoClient {
                     tail = null;
                 }
                 boolean due = !deferred && state == 1 && keys.due(relay443,t,frames.lastCompleted);
-                boolean ask = due && frames.wantsKey(t);
-                boolean refresh = due && tail != null && t >= nextStill;
-                VideoReorder.Missing missing = !deferred && state==1 && !switching && !ask && epoch==newestEpoch
+                // Give an eligible reference its single bounded repair attempt
+                // before asking the Mac to discard the prediction chain.
+                VideoReorder.Missing missing = !deferred && state==1 && !switching && epoch==newestEpoch
                         ? frames.missing(t) : null;
+                boolean ask = due && missing==null && frames.wantsKey(t);
+                boolean refresh = due && tail != null && t >= nextStill;
                 // One missing feedback packet must fit within the Mac's
                 // 360 ms video budget, including ordinary Wi-Fi jitter.
                 int interval = feedbackInterval(relay443,state,frames.lastCompleted,reportedFrame,
@@ -340,7 +342,10 @@ final class VideoClient {
                 // A short burst may be the last thing the Mac can send
                 // before its window fills. Don't round its ACK up a full poll.
                 boolean pending = relay443 && state==1 && frames.lastCompleted>reportedFrame && deadline>t;
-                selected.select(pending ? Math.max(1,Math.min(10,deadline-start)) : 10);
+                long poll = pending ? Math.min(10,deadline-start) : 10;
+                long repair = frames.predictionDue(start);
+                if (repair!=Long.MAX_VALUE) poll = Math.min(poll,repair-start);
+                selected.select(Math.max(1,poll));
                 selected.selectedKeys().clear();
                 long wait = now()-start;
                 if (wait >= 30) slowPolls++;

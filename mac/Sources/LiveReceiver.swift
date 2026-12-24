@@ -22,10 +22,19 @@ final class LiveReceiver: ObservableObject {
     @Published private(set) var meshStatus: String?
     private(set) var mesh: LiveMesh?
     private var meshCode = ""
+    @Published private(set) var product: ProductSession?
+    private(set) var productMode = false
+    private var service: PairingServiceClient?
+    private var room: PairingServiceClient.Room?
+    private var leaseUntil: TimeInterval = 0
+    private var renewAt: TimeInterval = 0
+    private var renewing = false
+    @Published private(set) var approving = false
+    var secondsRemaining: Int { max(0,Int(ceil(deadline-now))) }
     private var pasteboardChange: Int?
     var invitation: String {
         guard stage == .inviting else { return "" }
-        return mesh == nil ? "TL1|\(address.replacingOccurrences(of:":",with:"|"))|\(code)" : meshCode
+        return (productMode ? "TLP1|" : "") + (mesh == nil ? "TL1|\(address.replacingOccurrences(of:":",with:"|"))|\(code)" : meshCode)
     }
     let video = VideoShare()
     private var wantsVideo = false
@@ -71,6 +80,7 @@ final class LiveReceiver: ObservableObject {
     private var deadline: TimeInterval = 0
     private var heard: TimeInterval = 0
     private var stroke = LiveStroke()
+    private var swipePacer = TabletDisplayPacer()
     private var windowStart: TimeInterval = 0
     private var count = 0
     private var lastUpdate: TimeInterval = 0
@@ -85,13 +95,58 @@ final class LiveReceiver: ObservableObject {
         #endif
     }
 
+    func startProduct(_ session: Session) {
+        guard stage == .off, !session.running, !session.trackingPointer else { return }
+        productMode = true
+        #if !LOOPBACK_TEST
+        video.updateScreens()
+        #endif
+        if ProcessInfo.processInfo.environment["TOUCHLAB_MESH_FILE"] == nil {
+            do {
+                if let settings = try PairingServiceClient.load() {
+                    let provider = try PairingServiceClient(settings)
+                    let id = UUID()
+                    invitationID = id
+                    service = provider
+                    stage = .joining
+                    note = "正在创建临时连接…"
+                    Task {
+                        let startTime = now
+                        do {
+                            let room = try await provider.create()
+                            guard invitationID == id, stage == .joining else {
+                                try? await provider.end(room)
+                                return
+                            }
+                            self.room = room
+                            leaseUntil = startTime+Double(room.ttl)
+                            launch(session,room:room)
+                        } catch {
+                            if invitationID == id { close(error.localizedDescription) }
+                        }
+                    }
+                    return
+                }
+            } catch { note = error.localizedDescription; return }
+        }
+        launch(session)
+    }
+
     func start(_ session: Session) {
         guard stage == .off, !session.running, !session.trackingPointer else { return }
+        productMode = false
+        launch(session)
+    }
+
+    private func launch(_ session: Session, room: PairingServiceClient.Room? = nil) {
         self.session = session
         session.disconnectTablet()
-        guard desktopOK else { note = "请先在 Mac 本机登录并解锁。"; return }
+        guard desktopOK else { if stage != .off { close("请先在 Mac 本机登录并解锁。") }; note = "请先在 Mac 本机登录并解锁。"; return }
         do {
-            let config = try MeshLaunch.consume()
+            let config: MeshLaunch?
+            if let room {
+                config = MeshLaunch(phone:nil,command:room.command,invitation:room.invitation)
+            } else { config = try MeshLaunch.consume() }
             let loopback = LiveEndpoint(host:inet_addr("127.0.0.1"))
             #if LOOPBACK_TEST && DEVICE_TEST
             if let devicePeer {
@@ -136,7 +191,7 @@ final class LiveReceiver: ObservableObject {
                 deadline = now + 40
                 note = "正在接入私网，接入后将显示本次配对码。"
                 meshCode = config.invitation + code
-                mesh = try LiveMesh(config,port:sock.local.port) { [weak self] event in
+                mesh = try LiveMesh(config,port:sock.local.port,product:productMode) { [weak self] event in
                     guard let self, self.invitationID==id, self.stage != .off else { return }
                     switch event {
                     case .up:
@@ -164,7 +219,7 @@ final class LiveReceiver: ObservableObject {
     }
 
     private func invite() {
-        deadline = now + 120
+        deadline = min(now + 120,room == nil ? .infinity : leaseUntil)
         note = "配对码 2 分钟内有效，请用触界扫码。"
         stage = .inviting
         qr = Self.makeQR(invitation)
@@ -203,11 +258,74 @@ final class LiveReceiver: ObservableObject {
         return NSImage(cgImage:cg,size:img.extent.size)
     }
 
+    func authorize(_ id: UUID, displays: Set<CGDirectDisplayID>, control: Bool) {
+        guard productMode, id == invitationID, stage == .pending, !approving, !displays.isEmpty else { return }
+        mesh?.phase(.confirm)
+        #if !LOOPBACK_TEST
+        let shown = video.screens
+        video.updateScreens()
+        guard shown == video.screens else {
+            mesh?.phase(.scopeChanged)
+            note = "显示器已变化，请重新勾选屏幕。"
+            return
+        }
+        guard CGPreflightScreenCaptureAccess() else {
+            mesh?.phase(.sharePermission)
+            note = "需允许屏幕与系统音频录制。"
+            DispatchQueue.global().async { _ = CGRequestScreenCaptureAccess() }
+            return
+        }
+        #endif
+        let scope = video.screens.filter { displays.contains($0.id) }
+        guard scope.count == displays.count else {
+            mesh?.phase(.scopeChanged)
+            note = "显示器已变化，请重新勾选屏幕。"
+            return
+        }
+        if control && !CGPreflightPostEventAccess() {
+            mesh?.phase(.controlPermission)
+            note = "请在「\(GestureAccessError.settingsPath)」允许控制，或改为仅查看。"
+            _ = CGRequestPostEventAccess()
+            return
+        }
+        if let service, let room {
+            approving = true
+            Task {
+                let stamp = now
+                do {
+                    let ttl = try await service.activate(room)
+                    guard invitationID == id, stage == .pending, now < deadline else { return }
+                    leaseUntil = stamp + Double(ttl)
+                    renewAt = stamp + 20
+                    approving = false
+                    finishApproval(id,scope:scope,control:control)
+                } catch { if invitationID == id { close(error.localizedDescription) } }
+            }
+        } else { finishApproval(id,scope:scope,control:control) }
+    }
+
     func approve(_ id: UUID) {
+        guard !productMode else { return }
+        finishApproval(id,scope:[],control:false)
+    }
+
+    private func finishApproval(_ id: UUID, scope: [VideoShare.Screen], control: Bool) {
         guard id == invitationID, stage == .pending else { return }
         let t = now
         guard desktopOK, t < deadline, t-heard < 2 else { close("配对请求已过期，请重试。",phase:.closeTimeout); return }
         session?.disconnectTablet()
+        if productMode {
+            guard supportsPointer, wantsVideo, !scope.isEmpty,
+                  scope.allSatisfy({ video.screens.contains($0) }) else {
+                close("该设备或共享范围已变化，请重新连接。")
+                return
+            }
+            if control {
+                session?.toggle()
+                guard session?.direct == true else { close("无法开启控制，请检查辅助功能权限。"); return }
+            }
+            video.product = true
+        }
         approvedAfter = outbound
         modeAfter = outbound
         heard = t
@@ -216,7 +334,12 @@ final class LiveReceiver: ObservableObject {
         count = 0
         largestGap = 0
         if wantsVideo, let socket, let endpoint, let key {
-            video.onRetire = { [weak self] in self?.cancelPointer() }
+            video.onRetire = { [weak self] in
+                self?.swipePacer = TabletDisplayPacer()
+                self?.cancelPointer()
+                self?.product?.suspend()
+            }
+            video.onDisplay = { [weak self] in self?.displayTick($0) }
             video.onSubscribe = { [weak self] in self?.mesh?.phase(.subscribed) }
             video.connect(local:socket.local,peer:endpoint,key:key,client:client,mesh:mesh)
             if let mesh, !mesh.video(video.port) {
@@ -226,9 +349,24 @@ final class LiveReceiver: ObservableObject {
             }
         }
         supportsPointer = supportsPointer && video.port != 0
+        if productMode {
+            guard supportsPointer, let socket, let endpoint, let key, let session else {
+                close("画面通道创建失败。")
+                return
+            }
+            let owner = ProductSession(video:video,session:session,scope:scope,secret:key,client:client,
+                mesh:mesh,end:{ [weak self] message in self?.close(message) },
+                cancel:{ [weak self] in self?.cancelGesture() },
+                phase:{ [weak self] in self?.modeChanged() })
+            product = owner
+            pointer.onTap = { [weak owner] in owner?.tapped(epoch:$0,id:$1,point:$2) }
+            do { try owner.begin(local:socket.local,peer:endpoint) }
+            catch { close("无法启动有序会话通道。"); return }
+        }
         stage = .connected
         mesh?.phase(.approved)
-        note = "平板已连接，默认预演。"
+        if productMode && control { mesh?.phase(.liveOn) }
+        note = productMode ? "等待 Pad 显示共享画面。" : "平板已连接，默认预演。"
         stats = supportsPointer ? "共享画面后可预演点按、拖动、滚动与缩放" : "等待平板滑动"
         reply(.ready)
     }
@@ -238,8 +376,20 @@ final class LiveReceiver: ObservableObject {
     private func close(_ message: String, notify: Bool = true, phase: LiveMesh.Phase = .closeLocal) {
         guard stage != .off else { return }
         mesh?.phase(phase)
+        approving = false
+        renewing = false
+        pointer.onTap = nil
+        product?.shutdown()
+        product = nil
+        video.product = false
+        if let service, let room { Task { try? await service.end(room) } }
+        service = nil
+        room = nil
+        leaseUntil = 0
         cancelPointer()
         video.onRetire = nil
+        video.onDisplay = nil
+        swipePacer = TabletDisplayPacer()
         video.onSubscribe = nil
         video.disconnect()
         wantsVideo = false
@@ -267,8 +417,42 @@ final class LiveReceiver: ObservableObject {
         note = message
     }
 
-    private var sink: LiveStroke.Sink {
-        { [weak session] step,p,v in session?.tablet(step,p,vertical:v) ?? false }
+    private var sink: LiveStroke.Sink { sinkForUpdate(nil) }
+
+    private func sinkForUpdate(_ receipt: TimeInterval?) -> LiveStroke.Sink {
+        { [weak self] step,p,v in
+            guard let self, let session = self.session else { return false }
+            if step == .update, let receipt, !v, session.tabletRunning, session.direct, session.live {
+                let now = self.now
+                if self.video.wakeDisplay(now), now-receipt < 0.40 {
+                    if !self.swipePacer.immediate(p,after:session.fraction,at:now) {
+                        self.video.heldUpdate()
+                        return true
+                    }
+                } else { self.swipePacer = TabletDisplayPacer() }
+            } else { self.swipePacer = TabletDisplayPacer() }
+            if self.productMode && step == .begin {
+                guard let bounds = self.video.inputBounds(for:self.video.epoch,at:self.now),
+                      session.tablet(step,p,vertical:v,target:bounds) else { return false }
+            } else if !session.tablet(step,p,vertical:v) { return false }
+            // Warm the approved display on an accepted horizontal begin.
+            // The first position still bypasses coalescing.
+            if step == .begin, receipt != nil, !v, session.direct, session.live {
+                self.video.beginSwipe(self.now)
+            }
+            return true
+        }
+    }
+
+    private func displayTick(_ t: TimeInterval) {
+        guard swipePacer.waiting else { return }
+        // No tick can begin/finish a stroke, renew its lease or cross a
+        // mode/display boundary. Terminals always supply their own position.
+        guard let p = swipePacer.tick(at:t), stage == .connected, stroke.current != 0,
+              let session, session.direct, session.live, session.tabletRunning,
+              !session.tabletVertical else { video.displayUpdate(stale:true); return }
+        guard session.tablet(.update,p,vertical:false) else { cancelGesture(); return }
+        video.displayUpdate(stale:false)
     }
     private func cancelPointer() {
         if pointerMeter.reading != nil { stats = pointing ? "本轮触控已取消" : "" }
@@ -283,7 +467,7 @@ final class LiveReceiver: ObservableObject {
     }
     // Only the Mac confirmation for this exact connection may enable input.
     func confirmLive(_ id: UUID) {
-        guard stage == .connected, invitationID == id, let session, !session.direct else { return }
+        guard !productMode, stage == .connected, invitationID == id, let session, !session.direct else { return }
         guard !session.running, !pointing else {
             note = "平板手势还没结束。请先抬手，再开启实测。"
             mesh?.phase(.blocked)
@@ -320,11 +504,36 @@ final class LiveReceiver: ObservableObject {
             lastLockCheck = t
             guard desktopOK else { close("Mac 会话已锁定或不再活跃。",phase:.closeLock); return }
         }
+        if let service, let room {
+            if t >= leaseUntil { close("本次服务租约已过期。"); return }
+            if stage == .connected && !renewing && t >= renewAt {
+                let id = invitationID
+                renewing = true
+                Task {
+                    do {
+                        let ttl = try await service.renew(room)
+                        guard invitationID == id, stage == .connected else { return }
+                        renewing = false
+                        guard now < leaseUntil else { close("本次服务租约已过期。"); return }
+                        leaseUntil = t + Double(ttl)
+                        renewAt = t + min(20,Double(ttl)/2)
+                    } catch {
+                        guard invitationID == id, stage == .connected else { return }
+                        renewing = false
+                        if let failure = error as? PairingServiceClient.Failure,
+                           failure == .expired || failure == .rejected {
+                            close("本次服务授权已结束。")
+                        } else { renewAt = now + 4 }
+                    }
+                }
+            }
+        }
         if stage == .connected {
             // Let the client's six-second recovery finish before retiring the
             // pairing. A held button still expires independently after 350 ms.
             if t-heard >= 7 { close("平板连接中断，实测已关闭。",phase:.closeTimeout); return }
             video.poll(t)
+            product?.tick(t)
             if let epoch = pointer.epoch, pointer.expire(t) || video.inputBounds(for:epoch,at:t) == nil {
                 cancelPointer()
                 stats = "触控已中断，已结束本轮。请重新落指。"
@@ -358,14 +567,18 @@ final class LiveReceiver: ObservableObject {
 
     private func receive(_ p: LivePacket, _ from: LiveEndpoint, _ t: TimeInterval) {
         if stage == .inviting {
-            guard p.kind == .hello else { return }
+            guard p.kind == .hello, productMode == (p.position == 3) else { return }
             endpoint = from
             client = p.client
             peer = mesh?.peerLabel ?? from.ip
             clearInvitation()
+            #if !LOOPBACK_TEST
+            if productMode { video.updateScreens() }
+            #endif
             stage = .pending
             mesh?.phase(.requested)
             deadline = t + 60
+            if room != nil { leaseUntil = deadline }
             note = "请核对平板，60 秒内允许或拒绝。"
         }
         if p.kind == .bye {
@@ -376,9 +589,10 @@ final class LiveReceiver: ObservableObject {
             return
         }
         if p.kind == .hello {
+            guard productMode == (p.position == 3) else { return }
             if stage == .pending {
                 wantsVideo = p.position >= 1
-                supportsPointer = p.position == 2
+                supportsPointer = p.position >= 2
             } else if p.position < 2 && supportsPointer {
                 cancelPointer()
                 supportsPointer = false
@@ -394,6 +608,7 @@ final class LiveReceiver: ObservableObject {
                 cancelGesture()
                 modeAfter = outbound
                 video.control(t,recovering:true)
+                product?.recovering()
                 if let id = p.recoveryStroke, let session {
                     ready = order.seal(id,live:session.direct,stroke:stroke)
                 }
@@ -417,6 +632,11 @@ final class LiveReceiver: ObservableObject {
         video.control(t,acknowledgedAt:receipt)
         // Delayed idle must never drive, terminate or prolong a gesture.
         if ack == .heartbeat { reply(.echo,p); return }
+        if productMode {
+            guard let product else { return }
+            product.freshControl(t)
+            if p.stroke > 0 && !product.allows(p) { reply(.aborted,p); return }
+        } else if p.swipeEpoch != nil { return }
         // All gestures on this pairing share one monotonically increasing
         // stroke number. A delayed packet cannot reclaim the other recognizer.
         if p.stroke > 0 {
@@ -424,6 +644,7 @@ final class LiveReceiver: ObservableObject {
             guard order.admit(p,live:session?.direct == true)
             else { reply(.aborted,p); return }
             if p.stroke > previous {
+                product?.revokeEditor()
                 if p.pointer != nil { stroke.cancel(sink) } else { cancelPointer() }
             }
         }
@@ -442,7 +663,7 @@ final class LiveReceiver: ObservableObject {
             guard desktopOK else { close("请解锁 Mac 后重新连接。",phase:.closeLock); return }
             lastUpdate = 0
         }
-        let kind = stroke.handle(p,at:t,sink:sink)
+        let kind = stroke.handle(p,at:t,sink:sinkForUpdate(p.kind == .active ? receipt : nil))
         reply(kind,p)
         if p.kind == .active && kind == .echo {
             count += 1
@@ -497,7 +718,7 @@ final class LiveReceiver: ObservableObject {
     private func reply(_ kind: LivePacket.Kind, _ input: LivePacket? = nil, recoveryID: UInt32 = 0) {
         guard let key,let endpoint,let socket else { return }
         outbound += 1
-        let axis: UInt8 = kind.isReady && supportsPointer ? 2 : input?.pointer != nil ? 0 : input?.axis ?? 0
+        let axis: UInt8 = kind.isReady && supportsPointer ? (productMode ? 3 : 2) : input?.pointer != nil ? 0 : input?.axis ?? 0
         let out = LivePacket(kind:kind,axis:axis,live:stage == .connected && session?.direct == true,
                              client:client,seq:outbound,ack:inbound,stroke:input?.stroke ?? recoveryID,
                              position:kind.isReady ? Int32(video.port) : input?.position ?? 0)

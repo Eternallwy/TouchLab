@@ -1,0 +1,853 @@
+package dev.leo.touchlab;
+
+import android.graphics.Rect;
+import android.os.Build;
+import android.os.SystemClock;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowInsets;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import java.security.GeneralSecurityException;
+import java.util.Arrays;
+import java.util.Comparator;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+import static dev.leo.touchlab.PadStyle.*;
+
+/** Foreground product session. Display authorization, focus and local overlays are UI-thread owned. */
+final class RemoteDesktop extends FrameLayout implements SessionStream.Listener, AutoCloseable {
+    final int attempt;
+    private final MainActivity host;
+    private final LivePanel link;
+    private final TouchSurface touch;
+    private final LiveVideo video;
+    private final LiveClient client;
+    private final SessionStream stream;
+    private final PadStyle ui;
+    private final ControlTarget target = new ControlTarget();
+    private final FrameLayout chrome;
+    private enum Sheet { NONE, SELECT, GESTURES, QUALITY, LEAVE, ASK }
+    private Sheet sheet = Sheet.NONE;
+    private boolean closed, manual, interrupted, shaded, timedOut, fallback, lostScreen, tools, speed;
+    private boolean screenChanging;
+    private long waitSince, stoppedAt, editAt, tappedAt;
+    private final Runnable poll = this::tick;
+    private View handle, banner, floating, keyBar, focusBox;
+    private RemoteEditor editor;
+    private boolean multiline, imeSeen, reopening;
+    private int imeBottom, pan;
+    private final int[] rect = new int[4];
+    private final Rect hit = new Rect();
+    private int frames, confirmed, grants, committed, rejected, visibleImes;
+    private long worstIme;
+
+    RemoteDesktop(MainActivity host,LivePanel link,TouchSurface touch,LiveVideo video,LiveClient client,
+                  LiveWire.Invite invite,MeshSession mesh,int generation) throws GeneralSecurityException {
+        super(host);
+        this.host = host;
+        this.link = link;
+        this.touch = touch;
+        this.video = video;
+        this.client = client;
+        attempt = generation;
+        ui = new PadStyle(host);
+        stream = new SessionStream(invite,client.clientId(),mesh,this);
+        setMotionEventSplittingEnabled(false);
+        setImportantForAutofill(IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        chrome = new FrameLayout(host);
+        chrome.setMotionEventSplittingEnabled(false);
+        addView(chrome,new LayoutParams(FILL,FILL));
+        if (Build.VERSION.SDK_INT >= 30) {
+            setOnApplyWindowInsetsListener((v,insets) -> {
+                updateInsets(insets.getInsets(WindowInsets.Type.ime()).bottom);
+                return insets;
+            });
+        } else {
+            getViewTreeObserver().addOnGlobalLayoutListener(() -> {
+                if (closed || editor == null) return;
+                Rect frame = new Rect();
+                getWindowVisibleDisplayFrame(frame);
+                int bottom = getRootView().getHeight() - frame.bottom;
+                updateInsets(bottom > ui.dp(100) ? bottom : 0);
+            });
+        }
+    }
+
+    void start() {
+        waitSince = now();
+        paint();
+        stream.start();
+        postDelayed(poll,100);
+    }
+
+    String stats() {
+        return "PAD_SESSION frame="+frames+" control="+confirmed+" focus="+grants+" edited="+committed
+                +" rejected="+rejected+" ime="+visibleImes+" imeMaxMs="+worstIme+"\n";
+    }
+
+    private static long now() { return SystemClock.elapsedRealtime(); }
+
+    void receive(byte[] ciphertext) { stream.receive(ciphertext); }
+
+    @Override public void failed() {
+        if (!closed && link.desktop == this) host.endLive("安全会话已中断，请重新扫码。");
+    }
+
+    @Override public void close() {
+        if (closed) return;
+        closed = true;
+        removeCallbacks(poll);
+        client.target(0,false);
+        stream.close();
+        target.suspend();
+        hideEditor(false);
+        chrome.removeAllViews();
+        setBackgroundColor(BG);
+    }
+
+    private static int number(Object value,boolean signed) throws JSONException {
+        if (!(value instanceof Long)) throw new JSONException("Integer required");
+        long n = (Long)value;
+        if (n > Integer.MAX_VALUE || n < (signed ? Integer.MIN_VALUE : 0)) throw new JSONException("Range");
+        return (int)n;
+    }
+    private static int integer(JSONObject obj,String name) throws JSONException { return number(obj.get(name),false); }
+    private static boolean flag(JSONObject obj,String name) throws JSONException {
+        if (!(obj.get(name) instanceof Boolean)) throw new JSONException("Boolean required");
+        return obj.getBoolean(name);
+    }
+
+    @Override public void message(String type,JSONObject obj) throws JSONException {
+        if (closed) return;
+        switch (type) {
+            case "screens": screens(obj); break;
+            case "target": target(obj); break;
+            case "control": control(obj); break;
+            case "focus": grant(obj); break;
+            case "blur":
+                ControlTarget.Revocation result = target.revoked(
+                        integer(obj,"epoch"),integer(obj,"tap"),integer(obj,"focus"));
+                if (result != ControlTarget.Revocation.STALE) {
+                    boolean typing = editor != null;
+                    editAt = 0;
+                    hideEditor(false);
+                    paint();
+                    if (result == ControlTarget.Revocation.UNCONFIRMED) {
+                        rejected++;
+                        notice("无法确认输入，请在 Mac 画面核对");
+                    } else if (typing) notice("输入已取消，请重新点按输入框");
+                }
+                break;
+            case "edited":
+                if (target.edited(integer(obj,"epoch"),integer(obj,"focus"),integer(obj,"seq"),flag(obj,"ok"))) {
+                    if (target.focus() == 0) {
+                        rejected++;
+                        hideEditor(false);
+                        paint();
+                        notice("无法确认输入，请在 Mac 画面核对");
+                    } else {
+                        committed++;
+                        editAt = target.outstanding() == 0 ? 0 : now();
+                    }
+                }
+                break;
+            case "notice":
+                String text = obj.getString("message");
+                switch (text) {
+                    case "Mac 未允许控制": case "暂时无法切换屏幕": case "请重新选择屏幕":
+                        sheet = Sheet.NONE;
+                        paint();
+                        notice(text);
+                        break;
+                    case "请点按目标屏幕上的窗口": case "请在 Mac 上输入":
+                    case "请在 Mac 上验证此屏的三指切换": case "已暂停控制":
+                    case "Mac 端需要辅助功能权限": notice(text); break;
+                    default: break; // No arbitrary peer strings in UI or diagnostics.
+                }
+                break;
+            case "closed": host.endLive("Mac 已停止共享。"); break;
+            default: throw new JSONException("Unexpected session message");
+        }
+    }
+
+    private void screens(JSONObject obj) throws JSONException {
+        JSONArray entries = obj.getJSONArray("screens");
+        if (entries.length() < 1 || entries.length() > 32) throw new JSONException("Displays");
+        ControlTarget.Screen[] screens = new ControlTarget.Screen[entries.length()];
+        for (int i=0; i<entries.length(); i++) {
+            JSONObject s = entries.getJSONObject(i);
+            screens[i] = new ControlTarget.Screen(integer(s,"token"),s.getString("name"),
+                    integer(s,"w"),integer(s,"h"),number(s.get("x"),true),number(s.get("y"),true));
+        }
+        Arrays.sort(screens,Comparator.comparingInt((ControlTarget.Screen a) -> a.x).thenComparingInt(a -> a.y));
+        int prior = target.visible();
+        if (!target.offer(screens,integer(obj,"epoch"),flag(obj,"live"))) return;
+        stopInput();
+        manual = interrupted = timedOut = false;
+        waitSince = 0;
+        lostScreen = prior != 0 && target.find(prior) == null;
+        if (screens.length == 1 && !lostScreen) select(screens[0].token,false);
+        else { sheet = Sheet.SELECT; paint(); }
+    }
+
+    private void select(int token,boolean restore) {
+        stopInput();
+        blur(true,false);
+        fallback = restore;
+        lostScreen = false;
+        int id = target.select(token);
+        waitSince = now();
+        screenChanging = target.visible() != token;
+        timedOut = false;
+        sheet = Sheet.NONE;
+        if (stream.send("select","token",token,"epoch",target.epoch(),"id",id)) paint();
+    }
+
+    private void target(JSONObject obj) throws JSONException {
+        if (!target.target(integer(obj,"id"),integer(obj,"token"),integer(obj,"epoch"),
+                flag(obj,"live"),flag(obj,"swipe"))) return;
+        stopInput();
+        if (manual) { target.suspend(); return; }
+        timedOut = false;
+        sheet = Sheet.NONE;
+        waitSince = now();
+        paint();
+        maybeFrame();
+    }
+
+    void surfaceReset() {
+        if (closed) return;
+        stopInput();
+        if (target.surfaceReset() && !manual) {
+            // A video-only outage can produce hidden -> sharing on the
+            // same epoch while the independent control heartbeat stays live.
+            if (waitSince == 0) waitSince = now();
+            if (video.validEpoch(target.epoch())) { resume(); return; }
+        }
+        if (!manual && target.desired() != 0) paint();
+    }
+
+    void rendered(int epoch,int frame) {
+        if (closed || !video.valid(epoch)) return;
+        target.rendered(epoch,frame);
+        maybeFrame();
+    }
+
+    private void maybeFrame() {
+        if (manual || interrupted || !host.liveReady() || !video.valid(target.epoch())) return;
+        int frame = target.frameToConfirm();
+        if (frame > 0) {
+            frames++;
+            stream.send("frame","id",target.request(),"epoch",target.epoch(),"frame",frame);
+        }
+    }
+
+    private void control(JSONObject obj) throws JSONException {
+        if (manual || interrupted || !video.valid(target.epoch())
+                || (obj.has("token") && integer(obj,"token") != target.desired())) return;
+        boolean update = target.ready();
+        boolean checking = obj.has("checking") && flag(obj,"checking");
+        if (!target.confirm(integer(obj,"id"),integer(obj,"epoch"),flag(obj,"live"),flag(obj,"swipe"))) return;
+        client.target(target.live() ? target.epoch() : 0,target.swipe());
+        if (update) {
+            if (checking) notice("请三指横滑一次，等待 Mac 核验结果");
+            else notice(target.swipe() ? "已开启此屏三指切换" : "请在 Mac 上验证此屏的三指切换");
+            return;
+        }
+        confirmed++;
+        waitSince = 0;
+        timedOut = false;
+        tools = !target.live();
+        paint();
+        if (target.live()) {
+            if (fallback) notice("切换超时，已恢复"+name());
+            else if (screenChanging) notice("已切换到"+name());
+            else notice("控制已恢复，请重新落指");
+        }
+        fallback = screenChanging = false;
+    }
+
+    private void stopInput() {
+        client.target(0,false);
+        touch.interrupt("屏幕或控制权限改变");
+        hideEditor(false);
+        target.blur();
+        editAt = 0;
+    }
+
+    private void resume() {
+        if (closed || target.desired() == 0 || interrupted) return;
+        manual = false;
+        stopInput();
+        target.suspend();
+        waitSince = now();
+        sheet = Sheet.NONE;
+        timedOut = false;
+        stream.send("resume");
+        paint();
+    }
+
+    private void pause() {
+        manual = true;
+        stopInput();
+        target.suspend();
+        waitSince = 0;
+        stream.send("pause");
+        paint();
+    }
+
+    void focusChanged(boolean focus) {
+        if (closed) return;
+        if (!focus) blur(true,false);
+        connectionChanged();
+    }
+
+    void viewportChanged() {
+        if (closed) return;
+        blur(true,false);
+        if (target.ready()) resume();
+        else paint();
+    }
+
+    void connectionChanged() {
+        if (closed || target.desired() == 0 || manual) return;
+        boolean outage = link.recovering() || !host.liveReady();
+        if (outage && !interrupted) {
+            interrupted = true;
+            stoppedAt = now();
+            shaded = false;
+            boolean unknown = target.outstanding() > 0;
+            stopInput();
+            target.suspend();
+            sheet = Sheet.NONE;
+            paint();
+            if (unknown) notice("请在 Mac 画面核对上次输入");
+        } else if (!outage && interrupted) {
+            interrupted = false;
+            resume();
+        } else if (!outage && target.ready() && target.live() && !link.live && !client.canControl(target.epoch())) {
+            // A delayed UDP mode change cannot activate input. The ordered
+            // target/control pair will re-enable only the newly granted scope.
+            blur(true,false);
+        }
+    }
+
+    private void tick() {
+        if (closed) return;
+        connectionChanged();
+        long time = now();
+        if (interrupted) {
+            if (time-stoppedAt >= 10_000) { host.endLive("网络中断已超过 10 秒，连接已结束。"); return; }
+            if (!shaded && time-stoppedAt >= 1500) { shaded = true; paint(); }
+        } else if (waitSince > 0 && time-waitSince >= (target.count() > 0 ? 3000 : 10000)) {
+            waitSince = 0;
+            if (target.count() == 0) { host.endLive("等待共享授权超时，请重新扫码。"); return; }
+            if (!fallback && target.visible() != 0 && target.visible() != target.desired()
+                    && target.find(target.visible()) != null) select(target.visible(),true);
+            else { timedOut = true; stopInput(); target.suspend(); paint(); }
+        }
+        if (editor == null && pan > 0 && !link.motion.contact.held()) restorePan();
+        if (target.outstanding() > 0 && editAt > 0 && time-editAt >= 2000) {
+            blur(true,false);
+            notice("请在 Mac 画面核对上次输入");
+        }
+        if (target.tap() != 0 && target.focus() == 0 && time-tappedAt >= 1500) blur(true,false);
+        postDelayed(poll,100);
+    }
+
+    boolean touchAllowed() {
+        return !closed && !interrupted && !manual && sheet == Sheet.NONE && host.liveReady()
+                && target.active() && video.valid(target.epoch()) && client.canControl(target.epoch());
+    }
+
+    private boolean overlaps(View element,MotionEvent event) {
+        if (element == null || !element.isShown()) return false;
+        element.getHitRect(hit);
+        for (int i=0; i<event.getPointerCount(); i++)
+            if (hit.contains((int)event.getX(i),(int)event.getY(i))) return true;
+        return false;
+    }
+
+    boolean remoteTouch(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (!touchAllowed() || overlaps(floating,event) || overlaps(handle,event)
+                || overlaps(banner,event) || overlaps(keyBar,event)) {
+            restorePan();
+            return false;
+        }
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+            int i = event.getActionIndex();
+            int edge = ui.dp(24);
+            int x = (int)event.getX(i), y = (int)event.getY(i);
+            if (x < edge || y < edge || x >= getWidth()-edge || y >= getHeight()-edge
+                    || !video.bounds().contains(x,y+pan)) return false;
+            if (action == MotionEvent.ACTION_DOWN) {
+                if (editor != null || target.tap() != 0) blur(true,true);
+                if (tools) { tools = false; paint(); }
+                fade();
+            } else if (event.getPointerCount() == 3 && !target.swipe()) {
+                notice("请在 Mac 上验证此屏的三指切换");
+                return false;
+            }
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) restorePan();
+        return true;
+    }
+
+    void tapped(int stroke) {
+        if (!touchAllowed()) return;
+        target.tapped(stroke);
+        tappedAt = now();
+    }
+
+    private void grant(JSONObject obj) throws JSONException {
+        if (!touchAllowed() || target.tap() != client.lastTap() || now()-tappedAt > 1500) return;
+        if (!target.grant(integer(obj,"epoch"),integer(obj,"tap"),integer(obj,"focus"))) return;
+        JSONArray bounds = obj.getJSONArray("rect");
+        if (bounds.length() != 4) throw new JSONException("Focus rectangle");
+        for (int i=0; i<4; i++) {
+            rect[i] = number(bounds.get(i),false);
+            if (rect[i] > LiveWire.SCALE) throw new JSONException("Focus rectangle");
+        }
+        if (rect[2] == 0 || rect[3] == 0 || rect[0]+rect[2] > LiveWire.SCALE+1
+                || rect[1]+rect[3] > LiveWire.SCALE+1) throw new JSONException("Focus rectangle");
+        multiline = flag(obj,"multiline");
+        grants++;
+        showEditor();
+    }
+
+    private void blur(boolean notify,boolean holdPan) {
+        if (target.tap() == 0 && editor == null) return;
+        if (notify && target.tap() != 0) stream.send("blur","epoch",target.epoch(),"tap",target.tap(),"focus",target.focus());
+        target.blur();
+        editAt = 0;
+        hideEditor(holdPan);
+        if (!closed) paint();
+    }
+
+    private void edit(int epoch,int focus,String operation,String text) {
+        if (!touchAllowed() || editor == null || !target.matches(epoch,focus)) return;
+        int seq = target.allocateEdit(focus);
+        if (seq == 0) {
+            blur(true,false);
+            notice("输入待确认，请核对后再试");
+            return;
+        }
+        if (target.outstanding() == 1) editAt = now();
+        if (text == null) stream.send("edit","epoch",epoch,"focus",focus,"seq",seq,"op",operation);
+        else stream.send("edit","epoch",epoch,"focus",focus,"seq",seq,"op",operation,"text",text);
+    }
+
+    private void showEditor() {
+        if (editor != null || target.focus() == 0 || !touchAllowed()) return;
+        int epoch = target.epoch(), focus = target.focus();
+        reopening = tools || now()-tappedAt > 1500;
+        tools = false;
+        imeSeen = false;
+        editor = new RemoteEditor(host,multiline,new ImeCommit.Sink() {
+            @Override public void edit(String operation,String text) {
+                RemoteDesktop.this.edit(epoch,focus,operation,text);
+            }
+            @Override public void invalid() {
+                notice("无法输入这段文字，请分次输入普通文本");
+            }
+            @Override public void dismiss() { dismissEditor(); }
+        });
+        focusBox = new View(host);
+        focusBox.setBackground(ui.box(0,GREEN,6));
+        addView(focusBox,new LayoutParams(1,1));
+        LinearLayout bar = ui.stack(true);
+        bar.setPadding(ui.dp(16),0,ui.dp(12),0);
+        bar.setBackgroundColor(0xff171b21);
+        TextView label = ui.label("输入到 Mac",14,ACCENT,false);
+        ui.leading(label,R.drawable.ic_keyboard,20,ACCENT);
+        bar.addView(label);
+        editor.setPadding(ui.dp(20),0,0,0);
+        ui.fill(bar,editor);
+        bar.addView(ui.action("收起",R.drawable.ic_down,INK,this::dismissEditor));
+        keyBar = bar;
+        ui.add(this,bar,FILL,52,Gravity.BOTTOM,0,0);
+        paint();
+        positionEditor();
+        requestApplyInsets();
+        editor.show();
+    }
+
+    private void hideEditor(boolean holdPan) {
+        if (editor != null) {
+            RemoteEditor old = editor;
+            editor = null;
+            old.revoke();
+            removeView(keyBar);
+            removeView(focusBox);
+            keyBar = focusBox = null;
+            imeSeen = false;
+        }
+        if (!holdPan) restorePan();
+    }
+
+    private void restorePan() {
+        if (editor == null) {
+            pan = 0;
+            video.pan(0);
+        }
+    }
+
+    private void dismissEditor() {
+        hideEditor(false);
+        tools = true;
+        paint();
+    }
+
+    private void updateInsets(int bottom) {
+        imeBottom = bottom;
+        if (editor == null) return;
+        if (bottom > 0 && !imeSeen) {
+            imeSeen = true;
+            if (!reopening) {
+                visibleImes++;
+                worstIme = Math.max(worstIme,now()-tappedAt);
+            }
+        } else if (bottom == 0 && imeSeen) {
+            post(() -> { if (editor != null && imeSeen && imeBottom == 0) dismissEditor(); });
+        }
+        positionEditor();
+    }
+
+    private void positionEditor() {
+        if (editor == null || getHeight() < 1) return;
+        Rect picture = video.bounds();
+        float sx = picture.width()/(float)LiveWire.SCALE, sy = picture.height()/(float)LiveWire.SCALE;
+        int top = picture.top + Math.round(rect[1]*sy);
+        int bottom = Math.round((rect[1]+rect[3])*sy) + picture.top;
+        int available = getHeight() - imeBottom - ui.dp(52);
+        int margin = ui.dp(24);
+        pan = Math.max(0,Math.min(top-margin,bottom+margin-available));
+        video.pan(pan);
+        int inset = ui.dp(4);
+        LayoutParams lp = new LayoutParams(Math.round(rect[2]*sx)+2*inset,
+                Math.max(ui.dp(22),bottom-top)+2*inset,Gravity.LEFT|Gravity.TOP);
+        lp.leftMargin = picture.left + Math.round(rect[0]*sx) - inset;
+        lp.topMargin = top - inset - pan;
+        focusBox.setLayoutParams(lp);
+        keyBar.setTranslationY(-imeBottom);
+    }
+
+    void back() {
+        if (editor != null) { dismissEditor(); return; }
+        if (sheet != Sheet.NONE && sheet != Sheet.SELECT) {
+            sheet = target.desired() == 0 && target.count() > 0 ? Sheet.SELECT : Sheet.NONE;
+            paint();
+        } else if (sheet == Sheet.SELECT && target.ready()) {
+            sheet = Sheet.NONE;
+            paint();
+        } else open(Sheet.LEAVE);
+    }
+
+    private void open(Sheet next) {
+        touch.interrupt("打开本地工具");
+        if (editor != null || target.tap() != 0) blur(true,false);
+        sheet = next;
+        paint();
+    }
+
+    private String name() {
+        ControlTarget.Screen screen = target.find(target.desired());
+        return screen == null ? "屏幕" : screen.name;
+    }
+
+    private void paint() {
+        if (closed) return;
+        chrome.removeAllViews();
+        banner = handle = floating = null;
+        if (sheet == Sheet.LEAVE) { leave(); return; }
+        if (editor != null) return;
+        if (interrupted) {
+            if (shaded) pending("正在重新连接…","网络波动，请稍候。",0x82070b11);
+            else {
+                LinearLayout row = banner();
+                ui.place(row,ui.ring(0xffc4cbd3),22,22,0);
+                row.addView(ui.label("　网络波动，正在恢复…",15,INK,false));
+            }
+            return;
+        }
+        if (manual) {
+            LinearLayout row = banner();
+            TextView label = ui.label("已暂停操作，画面仍在共享",15,INK,false);
+            ui.leading(label,R.drawable.ic_pause,21,AMBER);
+            row.addView(label);
+            row.addView(ui.action("恢复控制",0,ACCENT,this::resume));
+            tools = true;
+            toolbar();
+            return;
+        }
+        if (sheet == Sheet.SELECT) { choose(); return; }
+        if (timedOut) {
+            LinearLayout box = modal(420,BG);
+            box.addView(ui.label("等待画面超时",20,INK,true));
+            ui.place(box,ui.label("没有收到新的画面确认，控制已暂停。",15,MUTED,false),AUTO,AUTO,12);
+            ui.place(box,ui.primary("重新选屏",R.drawable.ic_screen,() -> open(Sheet.SELECT)),AUTO,54,22);
+            box.addView(disconnect());
+            return;
+        }
+        if (!target.ready()) {
+            pending(target.desired() == 0 ? "正在等待共享屏幕…" : "正在显示"+name()+"…",
+                    "正在确认 Mac 画面",BG);
+            return;
+        }
+        switch (sheet) {
+            case GESTURES: gestures(); return;
+            case QUALITY: quality(speed); return;
+            case ASK:
+                pending("已申请控制","等待 Mac 允许，期间仍为仅查看。",0x95070b11);
+                return;
+            default: break;
+        }
+        if (!target.live()) {
+            LinearLayout row = banner();
+            TextView label = ui.label("仅查看　·　"+name(),15,INK,false);
+            ui.leading(label,R.drawable.ic_eye,20,ACCENT);
+            row.addView(label);
+            row.addView(ui.action("申请控制",0,ACCENT,() -> {
+                if (stream.send("ask")) open(Sheet.ASK);
+            }));
+        }
+        if (tools) toolbar();
+        else {
+            FrameLayout hitArea = new FrameLayout(host);
+            View dots = ui.symbol(R.drawable.ic_dot,INK,20);
+            dots.setPadding(ui.dp(8),ui.dp(8),ui.dp(8),ui.dp(8));
+            dots.setBackground(ui.box(0xf31a1d22,LINE,18));
+            ui.add(hitArea,dots,36,36,Gravity.CENTER,0,0);
+            hitArea.setContentDescription("展开工具条");
+            hitArea.setOnClickListener(v -> {
+                touch.interrupt("打开工具条");
+                tools = true;
+                paint();
+            });
+            handle = hitArea;
+            ui.add(chrome,hitArea,52,52,Gravity.END|Gravity.CENTER_VERTICAL,24,0);
+            fade();
+        }
+    }
+
+    private void fade() {
+        View current = handle;
+        if (current == null) return;
+        current.animate().cancel();
+        current.setAlpha(1f);
+        current.animate().alpha(.30f).setDuration(240).setStartDelay(4000).start();
+    }
+
+    private TextView disconnect() {
+        return ui.action("断开",R.drawable.ic_power,ALERT,() -> open(Sheet.LEAVE));
+    }
+
+    private void toolbar() {
+        LinearLayout row = ui.stack(true);
+        row.setPadding(ui.dp(6),ui.dp(3),ui.dp(6),ui.dp(3));
+        row.setBackground(ui.box(0xfa171b21,LINE,14));
+        row.setElevation(ui.dp(6));
+        row.setClickable(true);
+        boolean compact = getResources().getConfiguration().screenWidthDp < 720;
+        if (!manual) {
+            TextView name = ui.action(name(),R.drawable.ic_screen,ACCENT,
+                    target.count() > 1 ? () -> open(Sheet.SELECT) : null);
+            name.setMaxWidth(ui.dp(compact ? 126 : 206));
+            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            row.addView(name);
+            if (target.live()) {
+                boolean keyboard = target.focus() > 0;
+                tool(row,"键盘",R.drawable.ic_keyboard,keyboard ? ACCENT : MUTED,compact,
+                        keyboard ? this::showEditor : null);
+                tool(row,"手势",R.drawable.ic_touch,INK,compact,() -> open(Sheet.GESTURES));
+            }
+            tool(row,"画质",R.drawable.ic_quality,INK,compact,() -> open(Sheet.QUALITY));
+            if (target.live()) tool(row,"暂停",R.drawable.ic_pause,INK,compact,this::pause);
+        }
+        tool(row,"断开",R.drawable.ic_power,ALERT,compact,() -> open(Sheet.LEAVE));
+        if (!manual) tool(row,"收起工具条",R.drawable.ic_down,INK,true,() -> { tools = false; paint(); });
+        HorizontalScrollView holder = new HorizontalScrollView(host);
+        holder.setHorizontalScrollBarEnabled(false);
+        holder.addView(row,AUTO,ui.dp(56));
+        floating = holder;
+        int bottom = Math.max(ui.dp(80),video.getHeight()-video.bounds().bottom+ui.dp(80));
+        LayoutParams lp = new LayoutParams(AUTO,ui.dp(56),Gravity.CENTER_HORIZONTAL|Gravity.BOTTOM);
+        lp.leftMargin = lp.rightMargin = ui.dp(20);
+        lp.bottomMargin = Math.min(bottom,Math.max(ui.dp(24),getHeight()/3));
+        chrome.addView(holder,lp);
+    }
+
+    private void tool(LinearLayout row,String name,int icon,int color,boolean compact,Runnable task) {
+        TextView button = ui.action(compact ? "" : name,icon,color,task);
+        button.setContentDescription(name);
+        if (task == null) button.setAlpha(.65f);
+        row.addView(button);
+    }
+
+    private LinearLayout banner() {
+        if (banner != null) chrome.removeView(banner);
+        LinearLayout row = ui.stack(true);
+        row.setMinimumHeight(ui.dp(50));
+        row.setBackground(ui.box(0xfa13181f,LINE,14));
+        row.setElevation(ui.dp(5));
+        row.setClickable(true);
+        row.setPadding(ui.dp(16),ui.dp(4),ui.dp(16),ui.dp(4));
+        int top = video.bounds().top + ui.dp(38);
+        LayoutParams lp = new LayoutParams(AUTO,AUTO,Gravity.TOP|Gravity.CENTER_HORIZONTAL);
+        lp.topMargin = Math.min(top,ui.dp(100));
+        lp.leftMargin = lp.rightMargin = ui.dp(20);
+        chrome.addView(row,lp);
+        banner = row;
+        return row;
+    }
+
+    private void notice(String message) {
+        if (closed) return;
+        LinearLayout row = banner();
+        TextView label = ui.label(message,15,INK,false);
+        ui.leading(label,R.drawable.ic_info,20,ACCENT);
+        row.addView(label);
+        postDelayed(() -> {
+            if (row != banner || closed) return;
+            chrome.removeView(row);
+            banner = null;
+            if (manual || interrupted || !target.live()) paint();
+        },2600);
+    }
+
+    private LinearLayout modal(int width,int background) {
+        chrome.removeAllViews();
+        ScrollView overlay = new ScrollView(host);
+        overlay.setBackgroundColor(background);
+        overlay.setFillViewport(true);
+        overlay.setClickable(true);
+        FrameLayout wrap = new FrameLayout(host);
+        overlay.addView(wrap,FILL,AUTO);
+        LinearLayout box = ui.panel();
+        int w = Math.max(240,Math.min(width,getResources().getConfiguration().screenWidthDp-40));
+        ui.add(wrap,box,w,AUTO,Gravity.CENTER,0,0);
+        chrome.addView(overlay,new LayoutParams(FILL,FILL));
+        return box;
+    }
+
+    private void pending(String title,String note,int background) {
+        LinearLayout box = modal(410,background);
+        if (background == BG) { box.setBackground(null); box.setElevation(0); }
+        ui.place(box,ui.ring(GREEN),64,64,8);
+        ui.place(box,ui.label(title,20,INK,true),AUTO,AUTO,18);
+        ui.place(box,ui.label(note,15,MUTED,false),AUTO,AUTO,9);
+        ui.place(box,sheet == Sheet.ASK ? ui.action("返回查看",0,ACCENT,this::back) : disconnect(),AUTO,48,16);
+    }
+
+    private void leave() {
+        LinearLayout box = modal(440,target.visible() == 0 ? BG : 0xa6070b11);
+        ui.place(box,ui.label("断开与 Mac 的连接？",21,INK,true),AUTO,AUTO,12);
+        ui.place(box,ui.label("再次连接时，需要在 Mac 上重新确认。",15,MUTED,false),AUTO,AUTO,12);
+        LinearLayout row = ui.stack(true);
+        row.addView(ui.action("取消",0,INK,this::back));
+        TextView stop = ui.primary("断开",0,() -> host.endLive("已断开与 Mac 的连接。"));
+        stop.setTextColor(0xffffffff);
+        stop.setBackground(host.panel(0xffbd2633,12));
+        ui.place(row,stop,114,50,0);
+        ui.place(box,row,AUTO,AUTO,24);
+    }
+
+    private void choose() {
+        boolean first = !target.ready();
+        LinearLayout box = modal(720,first ? BG : 0xa6070b11);
+        ui.header(box,first ? target.live() ? "选择要控制的屏幕" : "选择要查看的屏幕" : "切换屏幕",
+                first ? () -> open(Sheet.LEAVE) : this::back);
+        TextView description = ui.label((lostScreen ? "原屏幕已停止共享　·　" : "Mac　·　")
+                +"已授权 "+target.count()+" 块屏幕",15,MUTED,false);
+        description.setGravity(Gravity.START);
+        ui.place(box,description,FILL,AUTO,4);
+        HorizontalScrollView scroll = new HorizontalScrollView(host);
+        scroll.setFillViewport(true);
+        LinearLayout tiles = ui.stack(true);
+        scroll.addView(tiles,AUTO,AUTO);
+        int available = getResources().getConfiguration().screenWidthDp;
+        int maxWidth = Math.max(132,Math.min(280,(available-136)/2));
+        boolean stacked = target.count() == 2 && Math.abs((long)target.at(0).y-target.at(1).y)
+                > Math.abs((long)target.at(0).x-target.at(1).x);
+        if (stacked) tiles.setOrientation(LinearLayout.VERTICAL);
+        for (int k=0; k<target.count(); k++) {
+            ControlTarget.Screen s = target.at(stacked && target.at(0).y > target.at(1).y ? 1-k : k);
+            boolean on = s.token == target.visible() && !first;
+            LinearLayout tile = ui.stack(false);
+            tile.setBackground(ui.box(on ? 0xff183535 : 0xff252a31,on ? GREEN : 0xff687380,12));
+            int icon = s.name.contains("内建") ? R.drawable.ic_mac : R.drawable.ic_screen;
+            ui.place(tile,ui.symbol(icon,on ? ACCENT : INK,38),38,38,0);
+            ui.place(tile,ui.label(s.name,17,INK,true),AUTO,AUTO,10);
+            String subtitle = on ? (target.live() ? "✓  正在控制" : "✓  正在查看") : s.width+" × "+s.height;
+            ui.place(tile,ui.label(subtitle,14,on ? ACCENT : MUTED,false),AUTO,AUTO,5);
+            tile.setFocusable(true);
+            tile.setOnClickListener(v -> { if (on) back(); else select(s.token,false); });
+            int height = stacked ? 128 : Math.min(174,Math.max(134,Math.round(maxWidth*s.height/(float)s.width)));
+            int width = Math.min(maxWidth,Math.max(132,Math.round(height*s.width/(float)s.height)));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ui.dp(width),ui.dp(height));
+            lp.setMargins(ui.dp(10),ui.dp(7),ui.dp(10),ui.dp(7));
+            tiles.addView(tile,lp);
+        }
+        ui.place(box,scroll,FILL,AUTO,18);
+        TextView tip = ui.label(target.live() ? "切换后，操作跟随所选屏幕，不受鼠标位置影响。" : "仅可观看共享画面，无法操作 Mac。",14,MUTED,false);
+        ui.leading(tip,target.live() ? R.drawable.ic_cursor : R.drawable.ic_eye,18,MUTED);
+        ui.place(box,tip,AUTO,AUTO,20);
+        if (first) ui.add(chrome,ui.brand(),AUTO,48,Gravity.START|Gravity.TOP,30,20);
+    }
+
+    private void gestures() {
+        LinearLayout box = modal(640,0xa6070b11);
+        ui.header(box,"手势指南",this::back);
+        ui.detail(box,R.drawable.ic_cursor,"单指轻点","点按目标。点中支持的普通输入框可调出键盘。");
+        ui.detail(box,R.drawable.ic_touch,"长按拖动","按住后移动，抬起手指即可松开。");
+        ui.detail(box,R.drawable.ic_touch,"双指滑动","上下滚动页面，双指捏合可缩放内容。");
+        ui.detail(box,R.drawable.ic_screen,"三指横滑",target.swipe()
+                ? "在所选屏幕上左右切换桌面。" : "请在 Mac 上验证此屏的三指切换。");
+        ui.detail(box,R.drawable.ic_mac,"三指竖滑","仅 Mac 单屏时可用。上滑看所有桌面，下滑查看当前应用窗口。");
+        ui.line(box);
+        ui.place(box,ui.label("从画面中间起手，避免触发系统边缘手势。",14,MUTED,false),AUTO,AUTO,16);
+    }
+
+    private void quality(boolean selected) {
+        LinearLayout box = modal(500,0x98070b11);
+        ui.header(box,"画质偏好",this::back);
+        ui.place(box,ui.label("本次连接生效",14,MUTED,false),AUTO,AUTO,4);
+        for (int i=0; i<2; i++) {
+            boolean fast = i==1;
+            ui.line(box);
+            LinearLayout row = ui.stack(true);
+            LinearLayout details = ui.stack(false);
+            details.setGravity(Gravity.START);
+            details.addView(ui.label(fast ? "流畅优先" : "清晰优先",16,INK,true));
+            TextView note = ui.label(fast ? "允许降低分辨率，减少快速移动时的停顿。" : "保持文字清晰，网络波动时可能降低帧率。",14,MUTED,false);
+            note.setGravity(Gravity.START);
+            ui.place(details,note,AUTO,AUTO,5);
+            ui.fill(row,details);
+            row.addView(ui.label(fast == selected ? "◉" : "○",23,fast == selected ? GREEN : MUTED,false));
+            row.setMinimumHeight(ui.dp(76));
+            row.setOnClickListener(v -> quality(fast));
+            ui.place(box,row,FILL,AUTO,6);
+        }
+        ui.line(box);
+        LinearLayout buttons = ui.stack(true);
+        TextView current = ui.label(name(),14,MUTED,false);
+        current.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+        ui.leading(current,R.drawable.ic_screen,18,MUTED);
+        ui.fill(buttons,current);
+        buttons.addView(ui.primary("应用",0,() -> {
+            if (stream.send("quality","speed",selected)) {
+                speed = selected;
+                back();
+                notice(selected ? "已选择流畅优先" : "已选择清晰优先");
+            }
+        }));
+        ui.place(box,buttons,FILL,AUTO,20);
+    }
+}

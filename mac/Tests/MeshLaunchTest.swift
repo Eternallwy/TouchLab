@@ -166,6 +166,26 @@ struct MeshLaunchTest {
         precondition(!udp.record(["UDPSTATS","11","14","0"]))
         precondition(udp.record(["UDPSTATS","10","15","1"]) && udp.fast == true)
         precondition(udp.status.contains("UDP 10 B") && udp.status.contains("TCP 15 B"))
+        let routeSample = ["ROUTE","1","1","5","0","1","0"]
+        precondition(!udp.selectedDirect && old.routeReport(routeSample)==nil)
+        for invalid in ["ROUTE 0 0 0 0 0", "ROUTE 0 0 0 0 0 0 extra", "ROUTE 00 0 0 0 0 0",
+                        "ROUTE +1 0 0 0 0 0", "ROUTE 1234567890123 1 0 0 1 0"] {
+            precondition(udp.routeReport(invalid.components(separatedBy:" "))==nil)
+        }
+        let p2p = ["P2P","1","2","7","1","2","1"]
+        precondition(udp.p2pReport(p2p)==nil)
+        precondition(udp.routeReport(routeSample)=="TL_PHASE mac-route 1 1 5 0 1 0")
+        for invalid in ["P2P 1 0 7 1 2 3", "P2P 1 0 7 1 2 1 extra", "P2P +1 0 7 1 2 1"] {
+            precondition(udp.p2pReport(invalid.components(separatedBy:" "))==nil)
+        }
+        precondition(udp.p2pReport(p2p)=="TL_PHASE mac-p2p 1 2 7 1 2 1" && udp.p2pReport(p2p)==nil)
+        precondition(udp.routeReport(routeSample)==nil && udp.expect(25) && udp.routeReport(routeSample)==nil)
+        precondition(udp.record(stats) && udp.routeReport(["ROUTE","1","1","4","0","1","0"])==nil)
+        precondition(udp.routeReport(routeSample) != nil)
+        precondition(udp.p2pReport(["P2P","0","0","6","1","0","0"])==nil)
+        precondition(udp.p2pReport(["P2P","0","0","8","1","0","0"]) != nil)
+        precondition(udp.selectedDirect && udp.expect(25) && udp.record(stats))
+        precondition(udp.routeReport(["ROUTE","1","1","6","0","1","1"]) != nil && !udp.selectedDirect)
         print("PASS   UDP 快速路径与收包计数独立，拒绝越序、溢出、倒退和不匹配的中继统计")
 
         for flags in ["0 0", "1 0", "1 1"] {

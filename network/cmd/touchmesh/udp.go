@@ -24,6 +24,7 @@ const (
 	videoKind
 	probeKind
 	echoKind
+	repairKind // tablet to relay only, never accepted from the peer
 
 	headerSize  = 14
 	tagSize     = 16
@@ -168,7 +169,12 @@ type udpRelay struct {
 	key           []byte
 	received, seq atomic.Uint64
 	direct        atomic.Bool
+	recheck       chan struct{}
 	mu            sync.Mutex
+	routes        routeStats
+	meshResponse  time.Time
+	controls      controlTraffic
+	repairs       *repairQueue
 	probes        [8]challenge
 	next          int
 	lastProof     udpProof
@@ -181,10 +187,10 @@ type udpRelay struct {
 	backup        [2]chan smallPacket
 }
 
-func openRelay(parent context.Context, v invite, lanes *[2]lane, direct bool) *udpRelay {
+func openRelay(parent context.Context, v invite, lanes *[2]lane) *udpRelay {
 	ctx, cancel := context.WithCancel(parent)
-	r := &udpRelay{role: v.role, key: relayKey(v.key, v.endpoint.Fingerprint), ctx: ctx, cancel: cancel, ready: make(chan struct{})}
-	r.direct.Store(direct)
+	r := &udpRelay{role: v.role, key: relayKey(v.key, v.endpoint.Fingerprint), ctx: ctx, cancel: cancel,
+		ready: make(chan struct{}), recheck: make(chan struct{}, 1)}
 	// Older app readers require the original four-field UDPSTATS.
 	if v.role == mesh.Tablet && os.Getenv("TOUCHLAB_PROBE_STATS") == "1" {
 		r.timing = &probeTiming{}
@@ -195,6 +201,10 @@ func openRelay(parent context.Context, v invite, lanes *[2]lane, direct bool) *u
 	}
 	r.conn = conn
 	_ = conn.SetReadBuffer(512 * 1024)
+	if r.role == mesh.Tablet {
+		r.repairs = &repairQueue{wake: make(chan struct{}, 1)}
+		r.wg.Go(func() { r.repairLoop(ctx) })
+	}
 	for i := range lanes {
 		l := &lanes[i]
 		l.seen = &pathWindow{}
@@ -270,6 +280,10 @@ func (r *udpRelay) confirm(token []byte, now time.Time) {
 			if !sent.After(r.lastProof.sent) || now.Before(r.lastProof.received) {
 				return
 			}
+			if !r.lastProof.live(now) {
+				r.controls = controlTraffic{}
+				r.repairs.reset()
+			}
 			r.lastProof = udpProof{sent: sent, received: now}
 			r.signaled.Do(func() { close(r.ready) })
 			return
@@ -288,61 +302,20 @@ func (r *udpRelay) fast() int {
 	return 0
 }
 
-func (r *udpRelay) waitForPath(ctx context.Context) {
-	if r.direct.Load() || r.conn == nil {
-		return
-	}
-	select {
-	case <-ctx.Done():
-	case <-r.ready:
-	case <-time.After(650 * time.Millisecond):
-	}
-}
-
-// Leave direct paths on the original two-second check. Allow a single
-// transient miss before backing off repeated unsuccessful discovery.
-func directInterval(misses int) time.Duration {
-	switch {
-	case misses >= 3:
-		return 8 * time.Second
-	case misses == 2:
-		return 4 * time.Second
-	default:
-		return 2 * time.Second
-	}
-}
-
-// The direct route may appear after pairing. Probe only the already pinned
-// peer. Probe failure never stops a working authenticated relay.
-func (r *udpRelay) checkDirect(ctx context.Context, n *mesh.Node, p mesh.Identity) {
-	misses := 0
-	tick := time.NewTicker(directInterval(misses))
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-		}
-		check, cancel := context.WithTimeout(ctx, 650*time.Millisecond)
-		path, err := n.Probe(check, p)
-		cancel()
-		direct := err == nil && path.Direct
-		r.direct.Store(direct)
-		previous := directInterval(misses)
-		if direct {
-			misses = 0
-		} else if misses < 3 {
-			misses++
-		}
-		if next := directInterval(misses); next != previous {
-			tick.Reset(next)
-		}
-	}
-}
-
 func (r *udpRelay) forward(ch mesh.Channel, data []byte) bool {
-	if r.direct.Load() || !r.healthy(time.Now()) {
+	now := time.Now()
+	if r.direct.Load() {
+		// Keep video on the selected path while protecting small control
+		// messages against a silent mesh. The existing copy worker still
+		// offers the same sealed packet on the mesh without queuing it.
+		if !backupEligible(ch, len(data)) || !r.backupDue(ch, now) {
+			return false
+		}
+		select {
+		case r.recheck <- struct{}{}:
+		default:
+		}
+	} else if !r.healthy(now) {
 		return false
 	}
 	kind := controlKind
@@ -351,6 +324,9 @@ func (r *udpRelay) forward(ch mesh.Channel, data []byte) bool {
 	}
 	if !r.send(kind, data) {
 		return false
+	}
+	if ch == mesh.Control {
+		r.sentControl(now)
 	}
 	r.offerBackup(ch, data)
 	return true
@@ -370,6 +346,11 @@ func (r *udpRelay) listen(ctx context.Context, lanes *[2]lane) {
 			continue
 		}
 		kind, data := window.open(buf[:n], r.key, mesh.Host+mesh.Tablet-r.role)
+		if kind != 0 && r.repairs != nil {
+			// Only authenticated, nonduplicate host envelopes reach here.
+			// All four kinds consume sequence numbers on the same socket.
+			r.observeHost(binary.BigEndian.Uint64(buf[6:]), window.high)
+		}
 		switch kind {
 		case probeKind:
 			r.send(echoKind, data)
@@ -379,7 +360,12 @@ func (r *udpRelay) listen(ctx context.Context, lanes *[2]lane) {
 			r.received.Add(uint64(n))
 			// App-level sequence, epoch and age checks still apply. Do not
 			// hold a queue or retransmit stale events during path switches.
-			_ = lanes[kind-1].localDelivery(data, true)
+			delivered, _ := lanes[kind-1].localDelivery(data, true)
+			// Deliver reordered packets for app-level validation, but never
+			// count an older envelope as fresh primary control activity.
+			if kind == controlKind && binary.BigEndian.Uint64(buf[6:]) == window.high {
+				r.receivedControl(true, delivered)
+			}
 		}
 	}
 }

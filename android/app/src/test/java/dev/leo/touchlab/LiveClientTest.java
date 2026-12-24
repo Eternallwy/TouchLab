@@ -285,6 +285,8 @@ public final class LiveClientTest {
             p.expect(LiveClient.POINTER_DONE);
 
             check(!p.client.connectionReport().contains("进度回执"),"tap retries must not count as progress");
+            check(p.client.connectionReport().contains("三指发送 · 进度变化 0 次，重复保活 0 次。"),
+                    "tap retries are not swipe packets");
             p.client.pointer(3,1,2,false,.25f,.30f,.3f,.35f);
             Frame drag = p.next(POINTER_ACTIVE);
             check(drag.axis==3 && drag.stroke==2 && drag.pointer.x==25000 && drag.pointer.u==30000,"drag start");
@@ -772,6 +774,78 @@ public final class LiveClientTest {
         } finally { p.socket.setSoTimeout(1800); }
         check(progress==null && retries>=1 && retries<=6 && !p.client.recovering(),"bounded relay terminal retries "+retries);
         return last;
+    }
+
+    private static void heldSwipeTiming() {
+        long sent=0;
+        int retries=0;
+        while (true) {
+            long wake=LiveClient.heldSwipeWake(sent,0);
+            if (wake==330) break;
+            check(wake<330 && wake-sent>=25 && wake-sent<=40,"bounded ACTIVE repeats");
+            if (wake<100) check(wake-sent==40,"healthy cadence unchanged");
+            sent=wake;
+            retries++;
+        }
+        // Eleven opportunities before the same cutoff, versus eight at 40 ms.
+        check(retries==11 && sent==305,"no burst or repeat at the 330 ms deadline");
+        check(LiveClient.heldSwipeWake(155,154)==195,"new echo disarms the early repeat");
+        check(LiveClient.heldSwipeWake(322,0)==330,"wake for cancellation before another send");
+    }
+
+    // Hold a fixed position and discard the first eight ACTIVE repeats.
+    // Previously the ninth was due at 360 ms, after the lease had expired.
+    private static void relayHeldSwipe(boolean outage) throws Exception {
+        try (DatagramSocket video=new DatagramSocket(new InetSocketAddress("127.0.0.1",0));
+             Peer p=new Peer(video.getLocalPort(),true)) {
+            p.pairPointers();
+            p.client.motion(BEGIN,HORIZONTAL,0);
+            p.client.motion(UPDATE,HORIZONTAL,.82f);
+            Frame first=p.next(ACTIVE);
+            if (first.position==0) first=p.next(ACTIVE);
+            check(first.position==82000,"initial position");
+            p.reply(first,ECHO);
+            p.expect(LiveClient.ACTIVE_ACK);
+            Frame repeat=first;
+            for (int i=0;i<9;i++) {
+                repeat=p.receive();
+                check(repeat.type==ACTIVE && repeat.stroke==first.stroke && repeat.axis==first.axis
+                        && repeat.position==first.position,"only fresh ACTIVE for the same held stroke");
+            }
+            String report=p.client.connectionReport();
+            check(report.contains("输入资格 · 当前有效 1，距上次有效输入回执 ")
+                    && report.contains("三指保活 · 主动补发 ") && !report.contains("主动补发 0 次")
+                    && report.contains("按住时超时 0 次"),"count only transmitted probes");
+            check(report.contains("三指发送 · 进度变化 1 次，重复保活 ") && !report.contains("重复保活 0 次"),
+                    "repeated active packets do not inflate progress changes");
+            if (!outage) {
+                p.reply(repeat,ECHO);
+                p.expect(LiveClient.ACTIVE_ACK);
+                p.client.motion(END,HORIZONTAL,.82f);
+                Frame end=p.next(END);
+                check(end.stroke==first.stroke,"no new stroke after short interruption");
+                Frame done=p.reply(end,FINISHED);
+                p.expect(LiveClient.COMPLETED);
+                p.send(done);
+                p.next(IDLE);
+                check(p.terminals.get()==1 && p.recovering.get()==0,"exactly one confirmed swipe");
+                return;
+            }
+            Frame hello=p.next(HELLO);
+            p.recovering(hello,2);
+            report=p.client.connectionReport();
+            check(report.contains("输入资格 · 当前有效 0，")
+                    && report.contains("按住时超时 1 次，最近超时输入回执年龄 ")
+                    && !report.contains("最近超时输入回执年龄 0 毫秒")
+                    && !report.contains("发送最长间隔 0 毫秒"),"preserve the interruption snapshot");
+            p.reply(repeat,ECHO);
+            p.recover(p.ready(hello,2,p.videoPort,false),false);
+            p.client.motion(UPDATE,HORIZONTAL,.85f);
+            p.client.motion(END,HORIZONTAL,.85f);
+            check(p.receive().type==IDLE && p.terminals.get()==0
+                    && p.client.connectionReport().contains("按住时超时 1 次"),
+                    "late progress cannot restore or release a retired swipe");
+        }
     }
 
     private static void relayJitter(boolean recover) throws Exception {
@@ -1537,6 +1611,10 @@ public final class LiveClientTest {
         meshVideo();
         meshDelay();
         System.out.println("PASS   私网 800–1200 ms 延迟下保留视频、触控能力和空闲连接，过期拖动不恢复");
+        heldSwipeTiming();
+        relayHeldSwipe(false);
+        relayHeldSwipe(true);
+        System.out.println("PASS   TL4 三指按住时有界续传，连续丢失八次回执后仍可确认，持续失联超时停发且不重放");
         relayJitter(false);
         relayJitter(true);
         System.out.println("PASS   443 迟到心跳和进度回执不提前打断手势、不延长有效期、不能单独触发松手");

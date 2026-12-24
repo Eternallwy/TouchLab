@@ -135,10 +135,11 @@ struct VideoWire {
         return try? AES.GCM.seal(bytes,using:key).combined
     }
 
-    // Stripe up to three independent XOR groups. A short wireless burst
-    // can then cost one packet per group without adding any datagrams.
+    // Keep IDRs at three interleaved groups: the receiver's repair frontier
+    // relies on that bound. A large fast prediction can interleave its last
+    // twelve groups at once. All data then precedes the final parity train.
     func fragments(_ data: Data, id: UInt32, keyframe: Bool, width: Int, height: Int,
-                   includeParity: Bool = true,
+                   includeParity: Bool = true, widePrediction: Bool = false,
                    emit: (Data, Int, Bool) -> Bool) -> Bool {
         guard id > 0, data.count > 0, data.count <= Self.maxSize,
               (2...4096).contains(width), (2...4096).contains(height) else { return false }
@@ -166,7 +167,8 @@ struct VideoWire {
             var base = 0
             while base < parts {
                 let groups = (parts-base+7)/8
-                let lanes = groups == 4 ? 2 : min(groups,3)
+                let lanes = widePrediction && !keyframe && groups <= 12
+                    ? groups : (groups == 4 ? 2 : min(groups,3))
                 var parity = [UInt64](repeating:0,count:lanes*chunk/8)
                 for round in 0..<8 {
                     for lane in 0..<lanes {

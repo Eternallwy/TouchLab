@@ -4,6 +4,7 @@ Only ADB stdin carries the disposable enrollment and the synthetic markers to
 the installed Pad helper. No network interfaces or ports are forwarded. This
 measures the ADB shell network context, not app UI/performance.
 """
+import base64
 from contextlib import ExitStack
 import hashlib
 import os
@@ -15,7 +16,7 @@ import subprocess as sp
 import sys
 import time
 
-from roundtrip import BINARY, helper, shutdown, stats, take, udp, udp_status, write_line
+from roundtrip import BINARY, shutdown, stats, take, udp, udp_status, write_line
 
 
 def pad_command():
@@ -30,13 +31,14 @@ lib=${dir#package:}/lib/arm64/libtouchmesh.so
 test "$(sha256sum "$lib" |cut -d" " -f1)" = "''' + digest + '''"
 export TMPDIR=/data/local/tmp
 export TOUCHLAB_PROBE_STATS=1
+export TOUCHLAB_SESSION=1
 echo MATCH
 exec "$lib"''']
 
 
-def process(stack, command):
+def process(stack, command, *, env=None):
     p=stack.enter_context(sp.Popen(command,stdin=sp.PIPE,stdout=sp.PIPE,
-                                  stderr=sp.DEVNULL,bufsize=0))
+                                  stderr=sp.DEVNULL,bufsize=0,env=env))
     def stop():
         if p.poll() is None:
             p.stdin.close()
@@ -47,6 +49,36 @@ def process(stack, command):
                 p.wait()
     stack.callback(stop)
     return p
+
+
+def expect_session(node, expected, deadline):
+    # The unbuffered pipes also carry complete, atomic stats groups. Bound
+    # each byte read so a partial adb line cannot outlive the probe deadline.
+    while True:
+        line = bytearray()
+        while not line.endswith(b'\n'):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([node.stdout], [], [], remaining)[0]:
+                raise SystemExit('ordered session timeout')
+            byte = node.stdout.read(1)
+            if not byte or len(line) >= 256:
+                raise SystemExit('invalid ordered session response')
+            line.extend(byte)
+        if line == expected:
+            return
+        if not re.fullmatch(rb'(?:STATS|UDPSTATS|ROUTE|P2P)(?: [0-9]{1,19}){3,9}\n', line):
+            raise SystemExit('ordered session mismatch')
+
+
+def check_session(mac, pad):
+    # Opaque ciphertext-sized markers only. Different lengths make a
+    # reflection distinguishable even with a deterministic test RNG.
+    deadline = time.monotonic() + 5
+    for sender, receiver, size in ((pad, mac, 64), (mac, pad, 96)):
+        marker = 'SESSION ' + base64.b64encode(secrets.token_bytes(size)).decode('ascii')
+        write_line(sender, marker)
+        expect_session(receiver, (marker + '\n').encode('ascii'), deadline)
+    print('ORDERED pad_to_mac=1 mac_to_pad=1', flush=True)
 
 
 class Probe:
@@ -160,7 +192,9 @@ def run(settings, burst=False):
         raise SystemExit('requires an automatic TLS trial')
     with ExitStack() as stack:
         sockets=[stack.enter_context(udp()) for _ in range(2)]
-        mac=helper(stack,settings,'host')
+        mac=process(stack,[BINARY],env={**os.environ, 'TOUCHLAB_SESSION':'1'})
+        stack.callback(shutdown,mac)
+        write_line(mac,' '.join(['host',*settings[:5],settings[6]]))
         for name,sock in zip(['CONTROL','VIDEO'],sockets):
             write_line(mac,name+' '+str(sock.getsockname()[1]))
         take(mac,'UP',22)
@@ -184,6 +218,7 @@ def run(settings, burst=False):
         ports=list(map(int,ready.split()[1:]))
         if len(set(ports))!=2 or not all(0<p<=65535 for p in ports):
             raise SystemExit('invalid loopback ports')
+        check_session(mac, pad)
         clients=[process(stack,['adb','-d','shell','-T','toybox','nc','-4','-n','-u',
                                 '-W','6','127.0.0.1',str(port)]) for port in ports]
         if burst:

@@ -5,7 +5,6 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
-	"time"
 
 	mesh "touchlab.local/network"
 )
@@ -120,28 +119,20 @@ func TestTL4SelfHosted(t *testing.T) {
 	}
 }
 
-func TestDirectPreference(t *testing.T) {
+func TestSyncOnFirstVerifiedPath(t *testing.T) {
 	v := invite{auto: true, endpoint: mesh.Endpoint{Auto443: true}}
-	p := mesh.Identity{ID: "one", IP: netip.MustParseAddr("100.64.0.2")}
 	relay := mesh.Path{Region: 999}
 	direct := mesh.Path{Direct: true}
-	now := time.Unix(1234, 0)
-	var c routeChoice
-	if c.accept(v, p, relay, now) || c.accept(v, p, relay, now.Add(directGrace-1)) ||
-		!c.accept(v, p, direct, now.Add(time.Millisecond)) || !c.accept(v, p, relay, now.Add(directGrace)) {
-		t.Fatal("direct must win immediately and relay only after the grace interval")
-	}
-	p.ID = "two"
-	if c.accept(v, p, relay, now.Add(time.Minute)) {
-		t.Fatal("must not reuse another peer's grace interval")
+	if !v.accepts(relay) || !v.accepts(direct) {
+		t.Fatal("automatic sync must not wait for a second proof of the same relay")
 	}
 	v.endpoint.Auto443 = false
-	if !c.accept(v, p, relay, now) || !c.accept(v, p, direct, now) {
+	if !v.accepts(relay) || !v.accepts(direct) {
 		t.Fatal("legacy auto must accept both paths immediately")
 	}
 	v.auto = false
 	for _, v.direct = range []bool{true, false} {
-		if c.accept(v, p, relay, now) == v.direct || c.accept(v, p, direct, now) != v.direct {
+		if v.accepts(relay) == v.direct || v.accepts(direct) != v.direct {
 			t.Fatal("explicit path selection not honored")
 		}
 	}

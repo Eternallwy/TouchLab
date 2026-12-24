@@ -19,7 +19,7 @@ compile_loop() {
     shift 2
     xcrun swiftc -O "$@" -swift-version 5 -target arm64-apple-macosx15.0 \
         -module-cache-path "$cache" -import-objc-header mac/Sources/SwipeBridge.h \
-        mac/Shared/*.swift mac/Sources/{Trace,Inputs,Session,Diagnostics,LiveReceiver,LiveMesh,LiveSocket,LiveWire,PointerDriver,PointerStream,VideoShare,VideoSender,VideoWire}.swift \
+        mac/Shared/*.swift mac/Sources/{Trace,Inputs,Session,Diagnostics,ProductLAN,ProductSession,ProductWire,PairingServiceClient,TargetFocus,LiveReceiver,LiveMesh,LiveSocket,LiveWire,PointerDriver,PointerStream,VideoShare,VideoSender,VideoWire}.swift \
         "mac/Tests/$name.swift" "$work/bridge.o" -o "$output"
 }
 loop=LiveLoop

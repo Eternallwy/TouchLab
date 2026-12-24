@@ -315,6 +315,212 @@ public final class VideoClientTest implements VideoClient.Listener {
         }
     }
 
+    // The 289596-byte wire train has 217 data fragments and 27 parity
+    // fragments. Match VideoWire.swift's short lanes and final singleton.
+    private void pacedKeyframes() throws Exception {
+        byte[] data = new byte[289596-217*MIN_PACKET-27*MAX_PACKET];
+        new Random(44).nextBytes(data);
+        int[] order = new int[244];
+        int n = 0;
+        for (int base=0;base<217;) {
+            int groups = (217-base+GROUP-1)/GROUP;
+            int lanes = groups==4 ? 2 : Math.min(groups,3);
+            for (int round=0;round<GROUP;round++) for (int lane=0;lane<lanes;lane++) {
+                int first = base+lane*GROUP;
+                int offset = round-GROUP+Math.min(GROUP,217-first);
+                if (offset>=0) order[n++] = first+offset;
+            }
+            for (int lane=0;lane<lanes;lane++) {
+                int first = base+lane*GROUP;
+                if (first+1<217) order[n++] = ~first;
+            }
+            base += lanes*GROUP;
+        }
+        check(n==244 && order[n-2]==216,"singleton closes the last data stripe");
+        boolean[] fast = {true};
+        for (boolean loss : new boolean[]{false,true}) {
+            VideoReorder q = new VideoReorder(this,true,()->fast[0]);
+            q.reset(2);
+            int[] replies = new int[217];
+            int packet = 0, asks = 0;
+            for (int t=0;t<=840;t++) {
+                fast[0] = t<340 || t>=560;
+                // Delayed burst, then resume the same train on the other path.
+                if (t<310 || t>=435) while (packet<n && packet*700/n<=t) {
+                    int i = order[packet++];
+                    if (loss && ((packet>=28 && packet<=33) || i==216)) continue;
+                    q.receive(read(part(2,1,i<0 ? IDR|PARITY : IDR,i<0 ? ~i : i,data)),t);
+                }
+                for (int i=0;i<217;i++) if (replies[i]==t && t>0)
+                    q.receive(read(part(2,1,IDR,i,data)),t);
+                q.expire(t);
+                check(t==0 || !q.wantsKey(t),"do not restart the paced IDR");
+                VideoReorder.Missing request = q.missing(t);
+                if (request==null) continue;
+                check(loss,"delay-only train must never generate a NACK");
+                for (long bits=request.mask;bits!=0;bits&=bits-1) {
+                    int i = request.base+Long.numberOfTrailingZeros(bits);
+                    check((i==25 || i==33 || i==41 || (i==216 && t>=700)) && replies[i]==0,
+                            "ask once for actual holes, after first send and parity");
+                    replies[i] = Math.max(700,t)+35;
+                    asks++;
+                }
+                q.requested(request,t);
+            }
+            expect("F2/1K");
+            check(q.delivered==1 && q.lost==0 && Arrays.equals(frame,data)
+                    && asks==(loss ? 4 : 0),"burst plus tail repaired in flight");
+        }
+
+        VideoReorder q = new VideoReorder(this,true);
+        q.reset(2);
+        q.receive(read(part(2,1,IDR,216,data)),0);
+        int parts = 0;
+        for (int t=20;t<400;t+=20) {
+            VideoReorder.Missing request = q.missing(t);
+            if (request==null) continue;
+            q.requested(request,t);
+            parts += Long.bitCount(request.mask);
+        }
+        check(parts==96,"one stalled IDR cannot exceed the sender's repair budget");
+        q.reset(3);
+        for (int i=0;i<217;i++) if (i!=20) q.receive(read(part(3,1,IDR,i,data)),0);
+        for (int t : new int[]{20,120}) {
+            VideoReorder.Missing request = q.missing(t);
+            check(request!=null && request.mask==(1L<<20),"repair and one retry");
+            q.requested(request,t);
+        }
+        check(q.missing(220)==null,"no third request for the same hole");
+    }
+
+    private void predictionRepairs() throws Exception {
+        boolean[] fast = {true};
+        VideoReorder q = new VideoReorder(this,true,()->fast[0]);
+        q.reset(2);
+        q.receive(read(part(2,1,IDR,0,SMALL)),0);
+        expect("F2/1K");
+        q.receive(read(part(2,3,0,0,SMALL)),20);
+        check(q.missing(23)==null,"let ordinary reordering win");
+        VideoReorder.Missing whole = q.missing(24);
+        check(whole.frame==2 && whole.base==0 && whole.mask==255,"unknown frame size uses the entire mask");
+        q.requested(whole,24);
+        q.receive(read(part(2,4,0,0,SMALL)),40);
+        q.expire(66);
+        check(q.missing(66)==null && !q.wantsKey(66) && events.isEmpty(),"one attempt keeps successors queued");
+        q.receive(read(part(2,2,0,0,SMALL)),67);
+        for (int i=2;i<=4;i++) expect("F2/"+i+"P");
+        check(!q.needKey && q.lost==0 && q.lastCompleted==4,"repaired P releases the whole chain");
+
+        byte[] data = new byte[GROUP*CHUNK];
+        new Random(3).nextBytes(data);
+        for (int i=0;i<GROUP;i++) if (i!=2 && i!=7) q.receive(read(part(2,5,0,i,data)),70);
+        q.receive(read(part(2,5,PARITY,0,data)),71);
+        check(q.missing(88)==null,"no P repair without a successor");
+        q.receive(read(part(2,6,0,0,SMALL)),89);
+        VideoReorder.Missing partial = q.missing(93);
+        check(partial.frame==5 && partial.mask==128,"leave one hole to parity");
+        q.requested(partial,93);
+        fast[0] = false;
+        q.receive(read(part(2,5,0,7,data)),126);
+        expect("F2/5P");
+        expect("F2/6P");
+        check(q.recovered==1 && q.reorderReport().contains("预测帧补片请求 2 次，其中整帧 1 次，请求后补齐 2 帧。")
+                && q.reorderReport().contains("关键帧补片请求 0 次，共 0 片。"),"separate P and IDR reports");
+
+        q.receive(read(part(2,8,0,0,SMALL)),140);
+        check(q.missing(144)==null,"no prediction repair on ordered transport");
+        fast[0] = true;
+        q.requested(q.missing(144),144);
+        q.expire(233);
+        check(!q.wantsKey(233) && q.lost==0,"bounded wait for older senders");
+        q.expire(234);
+        check(q.needKey && q.wantsKey(234) && q.lost==2,"missing answer falls back to IDR");
+        q.receive(read(part(2,7,0,0,SMALL)),235);
+        check(events.isEmpty() && q.missing(235)==null,"late repair cannot revive a discarded prediction");
+        q.receive(read(part(2,9,IDR,0,SMALL)),236);
+        expect("F2/9K");
+        q.receive(read(part(2,10,0,0,new byte[CHUNK*33])),237);
+        q.receive(read(part(2,11,0,0,SMALL)),238);
+        check(q.missing(244)==null,"no repair for oversized predictions");
+        q.reset(3);
+        q.receive(read(part(3,1,IDR,0,SMALL)),250);
+        expect("F3/1K");
+        q.receive(read(part(3,2,0,0,data)),260);
+        q.receive(read(part(3,3,0,0,SMALL)),285);
+        VideoReorder.Missing many = q.missing(290);
+        check(many.mask==254,"request only the missing fragments");
+        q.requested(many,290);
+        q.expire(369);
+        check(!q.wantsKey(369) && !q.needKey,"in-flight repair gets one bounded round trip");
+        q.expire(370);
+        check(q.wantsKey(370) && q.needKey && q.reorderReport().contains("补片超时 2 次"),
+                "partial P never outlives its 110 ms repair deadline");
+        q.receive(read(part(3,4,IDR,0,SMALL)),371);
+        expect("F3/4K");
+        q.receive(read(part(3,6,0,0,SMALL)),372);
+        q.requested(q.missing(376),376);
+        q.reset(4);
+        q.receive(read(part(3,5,0,0,SMALL)),380);
+        check(q.wantsKey(380) && q.missing(380)==null && events.isEmpty(),"display switch retires all repairs");
+
+        int baseline = q.lost;
+        q.receive(read(part(4,1,IDR,0,SMALL)),400);
+        expect("F4/1K");
+        q.receive(read(part(4,4,0,0,SMALL)),410);
+        q.requested(q.missing(414),414);
+        q.receive(read(part(4,2,0,0,SMALL)),432);
+        expect("F4/2P");
+        check(!q.wantsKey(432) && q.missing(432)==null,"respect sender spacing across two holes");
+        VideoReorder.Missing next = q.missing(434);
+        check(next.frame==3 && next.mask==255,"advance once to the next gap");
+        q.requested(next,434);
+        q.receive(read(part(4,3,0,0,SMALL)),461);
+        expect("F4/3P");
+        expect("F4/4P");
+        check(q.lost==baseline && q.lastCompleted==4 && !q.needKey,"two repaired references keep the chain");
+    }
+
+    private void swipeRecovery() throws Exception {
+        VideoReorder q = new VideoReorder(this,true,()->true);
+        q.reset(2);
+        q.receive(read(part(2,1,IDR,0,SMALL)),0);
+        expect("F2/1K");
+        byte[] data = new byte[32*CHUNK-19];
+        new Random(72).nextBytes(data);
+        for (int i=0;i<32;i++) if (i!=1 && i!=7 && i!=25 && i!=31)
+            q.receive(read(part(2,2,0,i,data)),20+i);
+        for (int i:new int[]{0,24}) q.receive(read(part(2,2,PARITY,i,data)),54);
+        q.receive(read(part(2,3,0,0,SMALL)),60);
+        VideoReorder.Missing m=q.missing(64);
+        check(m.frame==2 && m.base==0 && m.mask==((1L<<31)|(1L<<7)),"one XOR spare per group");
+        q.requested(m,64);
+        q.receive(read(part(2,2,0,31,data)),126);
+        check(q.missing(127)==null && !q.wantsKey(127),"no duplicate or speculative refresh");
+        q.receive(read(part(2,2,0,7,data)),128);
+        expect("F2/2P"); expect("F2/3P");
+        check(q.recovered==2 && q.lost==0 && q.reorderReport().contains("跨组补片 1 次"),
+                "a delayed multi-group repair preserves the chain");
+
+        // A new burst after a broken reference must not consume the reorder
+        // window or count every partial successor as another independent timeout.
+        q.receive(read(part(2,4,0,0,data)),150);
+        q.receive(read(part(2,5,0,0,data)),157);
+        q.receive(read(part(2,6,0,0,SMALL)),159);
+        check(q.missing(161)==null,"never request more than eight fragments");
+        q.expire(190);
+        for (int i=7;i<=18;i++) {
+            q.receive(read(part(2,i,0,0,data)),190+i);
+            q.receive(read(part(2,i,0,1,data)),190+i);
+        }
+        check(q.needKey && q.lastCompleted==3 && q.lost==15 && q.wantsKey(209)
+                && q.reorderReport().contains("预测帧 1 次，关键帧 0 次。窗口挤出 0 次")
+                && q.reorderReport().contains("依赖失效 14 帧"),"one timeout, fourteen dependents");
+        q.receive(read(part(2,20,0,0,SMALL)),210);
+        q.receive(read(part(2,19,IDR,0,SMALL)),217);
+        expect("F2/19K"); expect("F2/20P");
+        check(!q.needKey && q.lost==15 && events.isEmpty(),"preserve reordered IDR and successor");
+    }
+
     private void relayKeyframes() throws Exception {
         // Twenty-four authenticated data fragments in the Mac's striped order.
         // A relay can deliver a batch per 100 ms even though local UDP is fast.
@@ -460,6 +666,38 @@ public final class VideoClientTest implements VideoClient.Listener {
                 "ordinary paths retain fixed cooldown across progress");
     }
 
+    private void reorderedUdpTail() throws Exception {
+        byte[] data = new byte[CHUNK+13];
+        for (int tail : new int[]{87,88,120}) {
+            VideoReorder q = new VideoReorder(this,true,()->true);
+            q.reset(2);
+            q.receive(read(part(2,1,IDR,0,SMALL)),0);
+            expect("F2/1K");
+            q.receive(read(part(2,2,0,0,data)),10);
+            check(!q.wantsKey(50) && !q.wantsKey(81) && q.wantsKey(82),"fast solitary P soft threshold");
+            int next=tail==120 ? 126 : 90;
+            q.receive(read(part(2,3,0,0,SMALL)),next);
+            q.receive(read(part(2,3,0,0,SMALL)),next+2);
+            q.expire(next+3);
+            check(q.lost==0 && !q.wantsKey(next+3) && events.isEmpty(),"one successor can precede a tail");
+            q.receive(read(part(2,2,PARITY,0,data)),10+tail);
+            if (tail==87) {
+                expect("F2/2P"); expect("F2/3P");
+                check(q.recovered==1 && !q.needKey && q.lost==0,"delayed parity drains both pictures");
+            } else check(q.needKey && q.lost==2 && events.isEmpty(),"duplicate cannot move either deadline");
+        }
+        VideoReorder q = new VideoReorder(this,true,()->true);
+        q.reset(2);
+        q.receive(read(part(2,1,IDR,0,SMALL)),0);
+        expect("F2/1K");
+        q.receive(read(part(2,2,0,0,data)),10);
+        q.receive(read(part(2,3,0,0,SMALL)),90);
+        q.receive(read(part(2,4,0,0,SMALL)),91);
+        check(q.needKey && q.lost==3 && events.isEmpty(),"a second successor ends solitary grace");
+        q.receive(read(part(2,5,IDR,0,SMALL)),92);
+        expect("F2/5K");
+    }
+
     private void stalledRadio() throws Exception {
         VideoReorder q = new VideoReorder(this);
         q.reset(2);
@@ -579,7 +817,37 @@ public final class VideoClientTest implements VideoClient.Listener {
                 && report.contains("50 ms 共 3 次，起发已达 1 次，首片才达 1 次，组帧交付才达 1 次，最长 70 ms")
                 && report.contains("跳号长间隔 1 次"),"stamp wrap, interval stages, idle, missing frames and resets");
         check(events.size()==9,"timing must not change delivery");
+        check(!report.contains("443 组帧"),"no 443 metrics on the local path");
         events.clear();
+    }
+
+    private void timedPicture(VideoReorder q,int n,byte[] bytes,int start,int end) throws Exception {
+        int last = (bytes.length-1)/CHUNK;
+        for (int i=0;i<=last;i++)
+            q.receive(timed(2,n,n==1 ? IDR : 0,i,bytes,n*16),i==last ? end : start);
+    }
+
+    private void largePredictionTiming() throws Exception {
+        boolean[] fast = {true};
+        VideoReorder q = new VideoReorder(this,true,()->fast[0]);
+        q.reset(2);
+        byte[] large = new byte[24*CHUNK+1];
+        timedPicture(q,1,large,0,0);       // IDR
+        timedPicture(q,2,large,10,58);     // assembly gap
+        timedPicture(q,3,large,115,148);   // first packet already late
+        timedPicture(q,4,large,159,170);
+        timedPicture(q,5,new byte[24*CHUNK],181,229);  // exactly at size threshold
+        fast[0] = false;
+        timedPicture(q,6,large,230,288);   // ordered fallback
+        fast[0] = true;
+        byte[] small = new byte[CHUNK+1];
+        q.receive(timed(2,7,0,0,small,112),300);
+        timedPicture(q,8,large,304,304);   // complete but waiting for its predecessor
+        q.receive(timed(2,7,0,1,small,112),339);
+        String report = q.reorderReport();
+        check(report.contains("组帧交付才达 3 次") && report.contains(
+                "443 组帧 · 大预测帧 4 帧，交付才达 50 ms 共 1 次，首片至交付至少 33 ms 共 3 次，最长 48 ms。"),report);
+        check(events.size()==8,"timing classification must not alter delivery");
     }
 
     private SocketAddress target;
@@ -746,7 +1014,7 @@ public final class VideoClientTest implements VideoClient.Listener {
         }
     }
 
-    private void repairLoopback() throws Exception {
+    private void repairLoopback(boolean prediction) throws Exception {
         try (DatagramSocket socket = new DatagramSocket(new InetSocketAddress(invite.peer.getAddress(),0))) {
             socket.setSoTimeout(1500);
             VideoClient video = new VideoClient(invite,socket.getLocalPort(),CLIENT,this,true,true,()->true);
@@ -757,14 +1025,27 @@ public final class VideoClientTest implements VideoClient.Listener {
                 expect("S2/1/0/2");
                 feedback(socket);
                 check(flags==REQUEST_IDR,"initial IDR request");
-                // Only the short tail is needed to prove loss of earlier blocks.
-                send(socket,part(2,1,IDR,95,new byte[95*CHUNK+12]));
+                if (prediction) {
+                    send(socket,part(2,1,IDR,0,SMALL));
+                    expect("F2/1K");
+                    feedback(socket);
+                    send(socket,part(2,3,0,0,SMALL));
+                } else {
+                    // Only the short tail is needed to prove loss of earlier blocks.
+                    send(socket,part(2,1,IDR,95,new byte[95*CHUNK+12]));
+                }
                 feedback(socket);
-                check(flags==0 && generation==2,"selective repair keeps the IDR in flight");
+                check(flags==0 && generation==2,"selective repair does not request a new IDR");
                 ByteBuffer b = readFeedback(socket);
                 check(b.getInt()==0x544c4e31 && b.getLong()==CLIENT && b.getLong()==seq && b.getInt()==2
-                        && b.getInt()==1 && b.getInt()==0 && b.getLong()==0xffffL && !b.hasRemaining(),
+                        && b.getInt()==(prediction ? 2 : 1) && b.getInt()==0
+                        && b.getLong()==(prediction ? 0xffL : 0xffffL) && !b.hasRemaining(),
                         "TLN1 after successful ordinary feedback, same sequence and peer");
+                if (prediction) {
+                    send(socket,part(2,2,0,0,SMALL));
+                    expect("F2/2P");
+                    expect("F2/3P");
+                }
             } finally {
                 video.close();
             }
@@ -968,8 +1249,14 @@ public final class VideoClientTest implements VideoClient.Listener {
         System.out.println("PASS   TLQ1 首片排队与吞吐、时钟回绕、10 秒基线、切屏与超时重置、普通回执优先");
         System.out.println("PASS   TL4 UDP 每秒 60/90/120 帧和 TCP 每秒 30 帧逐帧确认，12 帧突发累计确认一次，关键帧立即确认，静止保活不变");
         new VideoClientTest().viewportLoopback();
-        new VideoClientTest().repairLoopback();
+        new VideoClientTest().repairLoopback(false);
+        new VideoClientTest().repairLoopback(true);
         new VideoClientTest().largeKeyframes();
+        new VideoClientTest().pacedKeyframes();
+        new VideoClientTest().predictionRepairs();
+        new VideoClientTest().reorderedUdpTail();
+        new VideoClientTest().swipeRecovery();
+        System.out.println("PASS   TLN1 700 ms 交错首发、仅延迟与连续丢片、补片预算和预测帧单次修复");
         System.out.println("PASS   TLN1 大关键帧选择性补片、纠错优先、轮转与限速、尾片、切屏与硬时限");
         System.out.println("PASS   TLR1 首次、旋转、分屏、刷新率、定期与共享代际变更上报，反馈序号和随机数独立校验");
         VideoClientTest test = new VideoClientTest();
@@ -983,6 +1270,7 @@ public final class VideoClientTest implements VideoClient.Listener {
         test.stalledRadio();
         test.burstRepair();
         test.timing();
+        new VideoClientTest().largePredictionTiming();
         test.loopback(args.length==1 && "--full-size".equals(args[0]));
         new VideoClientTest().meshStatus();
         System.out.println("PASS   私网延迟 1200 ms 首次订阅与 800 ms 画面状态，失联一秒遮蔽且旧回执不能恢复");

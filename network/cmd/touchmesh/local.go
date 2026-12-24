@@ -50,24 +50,28 @@ func (l *lane) send(role mesh.Role, ch mesh.Channel, relay *udpRelay) {
 	}
 }
 
-func (l *lane) deliver() {
+func (l *lane) deliver(ch mesh.Channel, relay *udpRelay) {
 	buf := make([]byte, mesh.MaxPacket+1)
 	for {
 		size, err := l.wire.Receive(buf)
 		if err != nil {
 			return
 		}
-		if l.localDelivery(buf[:size], false) != nil {
+		delivered, err := l.localDelivery(buf[:size], false)
+		if err != nil {
 			return
+		}
+		if ch == mesh.Control && relay != nil {
+			relay.receivedControl(false, delivered)
 		}
 	}
 }
 
-func (l *lane) localDelivery(payload []byte, udp bool) error {
+func (l *lane) localDelivery(payload []byte, udp bool) (bool, error) {
 	port := l.target.Load()
 	if port == 0 || l.seen.duplicate(payload, udp, time.Now()) {
-		return nil
+		return false, nil
 	}
 	_, err := l.sock.WriteToUDPAddrPort(payload, netip.AddrPortFrom(localhost, uint16(port)))
-	return err
+	return err == nil, err
 }

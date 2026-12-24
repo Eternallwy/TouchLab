@@ -1,0 +1,42 @@
+package dev.leo.touchlab;
+
+import java.io.BufferedReader;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.InputStreamReader;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+
+/** Only the Swift loopback executable supplies this ephemeral invitation. */
+public final class ProductProbe {
+    static void exchange(SessionCipher cipher, Socket socket, String request, String expected) throws Exception {
+        byte[] record = cipher.seal(request.getBytes(StandardCharsets.UTF_8));
+        DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+        out.writeInt(record.length);
+        out.write(record);
+        DataInputStream input = new DataInputStream(socket.getInputStream());
+        int count = input.readInt();
+        assert count >= SessionCipher.MIN && count <= SessionCipher.MAX;
+        byte[] reply = new byte[count];
+        input.readFully(reply);
+        assert new String(cipher.open(reply), StandardCharsets.UTF_8).contains(expected);
+    }
+
+    public static void main(String[] args) throws Exception {
+        LiveWire.Invite invite = new LiveWire.Invite(new BufferedReader(new InputStreamReader(System.in)).readLine());
+        if (!invite.peer.getAddress().isLoopbackAddress()) throw new IllegalArgumentException();
+        SessionCipher cipher = new SessionCipher(invite.key, 11);
+        try (Socket s = new Socket(); DatagramSocket udp = new DatagramSocket()) {
+            s.connect(invite.peer, 2000);
+            s.setSoTimeout(3000);
+            exchange(cipher, s, "{\"t\":\"hi\",\"n\":1}", "\"epoch\":18");
+            byte[] action = new LiveWire(invite).seal(new LiveWire.Frame(
+                    LiveWire.ACTIVE, 1, false, 11, 12, 10, 8, 30000, null, 18));
+            udp.send(new DatagramPacket(action, action.length, invite.peer));
+            exchange(cipher, s, "{\"t\":\"edit\",\"seq\":1,\"op\":\"insert\",\"n\":2,\"epoch\":18,\"text\":\"北京🇨🇳\"}",
+                    "\"ok\":true");
+        }
+    }
+}

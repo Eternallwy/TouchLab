@@ -68,6 +68,67 @@ func TestUDPReceiveWindow(t *testing.T) {
 	}
 }
 
+func TestUDPControlFreshness(t *testing.T) {
+	listen := func() *net.UDPConn {
+		c, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(localhost, 0)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	sender, app := listen(), listen()
+	pad := &udpRelay{role: mesh.Tablet, conn: listen(), key: []byte("local-test")}
+	pad.ctx, pad.cancel = context.WithCancel(t.Context())
+	defer pad.close()
+	lanes := [2]lane{{sock: listen(), seen: &pathWindow{}}}
+	lanes[0].bind(app.LocalAddr().(*net.UDPAddr).AddrPort().Port())
+	pad.wg.Go(func() { pad.listen(pad.ctx, &lanes) })
+
+	send := func(seq uint64, duplicate bool) {
+		t.Helper()
+		data := bytes.Repeat([]byte{byte(seq)}, 68)
+		if duplicate {
+			lanes[0].seen.duplicate(data, false, time.Now()) // mesh won this race
+		}
+		packet := relayPacket(pad.key, mesh.Host, controlKind, seq, data)
+		if _, err := sender.WriteToUDP(packet, pad.conn.LocalAddr().(*net.UDPAddr)); err != nil {
+			t.Fatal(err)
+		}
+		if !duplicate {
+			app.SetReadDeadline(time.Now().Add(time.Second))
+			var buf [69]byte
+			if n, err := app.Read(buf[:]); err != nil || !bytes.Equal(data, buf[:n]) {
+				t.Fatalf("unexpected application delivery at %d", seq)
+			}
+		}
+	}
+	// The relay reader is serial. Each lower-numbered envelope also acts
+	// as a barrier ensuring the preceding delivery has finished.
+	send(10, false)
+	send(9, false)
+	pad.mu.Lock()
+	pad.lastProof = udpProof{sent: time.Now(), received: time.Now()}
+	pad.mu.Unlock()
+	pad.sentControl(time.Now())
+	waiting := func() bool {
+		pad.mu.Lock()
+		defer pad.mu.Unlock()
+		return !pad.controls.waiting.IsZero()
+	}
+	send(8, false)
+	send(11, true)
+	send(7, false)
+	if !waiting() {
+		t.Fatal("old or duplicated control cleared the outstanding request")
+	}
+	send(12, false)
+	send(6, false)
+	if waiting() {
+		t.Fatal("fresh primary control did not end protection")
+	}
+}
+
 func TestUDPProofDeadline(t *testing.T) {
 	r := &udpRelay{ready: make(chan struct{})}
 	start := time.Now()
@@ -79,7 +140,7 @@ func TestUDPProofDeadline(t *testing.T) {
 	r.confirm(token[:], at(-1))
 	r.confirm(make([]byte, 16), at(1))
 	r.confirm(stale[:], at(50))
-	if r.healthy(at(50)) || r.backupDue(at(50)) || r.lastProof != (udpProof{}) {
+	if r.healthy(at(50)) || r.backupDue(mesh.Control, at(50)) || r.lastProof != (udpProof{}) {
 		t.Fatal("invalid, premature or stale echo enabled UDP")
 	}
 	r.confirm(token[:], at(250))
@@ -89,7 +150,7 @@ func TestUDPProofDeadline(t *testing.T) {
 		t.Fatal("matched challenges must be consumed")
 	}
 	for _, ms := range []int{250, 300, 549, 550, 600} {
-		if want := ms < 550; r.healthy(at(ms)) != want || r.backupDue(at(ms)) != want {
+		if want := ms < 550; r.healthy(at(ms)) != want || r.backupDue(mesh.Control, at(ms)) != want {
 			t.Fatalf("expected UDP and backup=%v after %dms", want, ms)
 		}
 	}
@@ -110,11 +171,11 @@ func TestUDPSlowEchoAndOutage(t *testing.T) {
 			continue // One dropped echo.
 		}
 		before := received.Add(-time.Nanosecond)
-		if i > 0 && (!r.healthy(before) || !r.backupDue(before)) {
+		if i > 0 && (!r.healthy(before) || !r.backupDue(mesh.Control, before)) {
 			t.Fatalf("route flapped before echo %d", i)
 		}
 		r.confirm(token[:], received)
-		if !r.healthy(received) || !r.backupDue(received) {
+		if !r.healthy(received) || !r.backupDue(mesh.Control, received) {
 			t.Fatalf("slow route must keep control backup at echo %d", i)
 		}
 		last = received
@@ -124,13 +185,13 @@ func TestUDPSlowEchoAndOutage(t *testing.T) {
 	token := [16]byte{201}
 	r.probes[0] = challenge{token, last}
 	r.confirm(token[:], at(300))
-	if !r.healthy(at(299)) || r.healthy(at(300)) || r.backupDue(at(300)) {
+	if !r.healthy(at(299)) || r.healthy(at(300)) || r.backupDue(mesh.Control, at(300)) {
 		t.Fatal("the 300 ms echo cannot revive an expired route")
 	}
 	fresh := [16]byte{202}
 	r.probes[1] = challenge{fresh, at(340)}
 	r.confirm(fresh[:], at(380))
-	if !r.healthy(at(380)) || r.backupDue(at(474)) || !r.backupDue(at(475)) {
+	if !r.healthy(at(380)) || r.backupDue(mesh.Control, at(474)) || !r.backupDue(mesh.Control, at(475)) {
 		t.Fatal("fast recovery must reset the backup threshold to the new send time")
 	}
 }
@@ -142,11 +203,19 @@ func pythonRelay(t *testing.T) (mesh.Endpoint, func()) {
 	const script = `
 import asyncio, socket, sys
 from tunnel import relay_keys
-from relay_listener import Relay, serve_datagrams
+from relay_listener import HEADER, TAG, Relay, serve_datagrams
+
+class LossyRelay(Relay):
+    def forward(self, packet, address, now, repairs=None):
+        delivery = super().forward(packet, address, now, repairs)
+        # Lose one marked test video after caching, on the way to the Pad.
+        if delivery and packet[4:6] == b'\x01\x02' and packet[HEADER.size:-TAG] == bytes([22])*1188:
+            return None
+        return delivery
 
 async def main():
     keys = relay_keys("test-auth-host-1", "test-auth-pad-02", "ab"*32)
-    relay = Relay(*(bytes.fromhex(k) for k in keys.decode("ascii").split()))
+    relay = LossyRelay(*(bytes.fromhex(k) for k in keys.decode("ascii").split()))
     loop = asyncio.get_running_loop()
     done = asyncio.Event()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -215,7 +284,7 @@ func TestUDPRelayLoopback(t *testing.T) {
 				t.Fatal("failed to bind local lane")
 			}
 		}
-		c.relay = openRelay(t.Context(), invite{role: role, key: auth, endpoint: ep}, &c.lanes, false)
+		c.relay = openRelay(t.Context(), invite{role: role, key: auth, endpoint: ep}, &c.lanes)
 		t.Cleanup(c.relay.close)
 		return c
 	}
@@ -266,6 +335,47 @@ func TestUDPRelayLoopback(t *testing.T) {
 			t.Fatalf("wrong byte count for packet %d", i)
 		}
 	}
+	// No Mac retry. Only an authenticated kind 5 request and the relay's
+	// signed cache can recover marker 22. Each marker must arrive once.
+	pending := map[byte]bool{21: true, 22: true, 23: true}
+	for _, marker := range []byte{21, 22, 23} {
+		if !host.relay.forward(mesh.Video, bytes.Repeat([]byte{marker}, mesh.MaxPacket)) {
+			t.Fatal("failed to send repair fixture")
+		}
+	}
+	pad.app[1].SetReadDeadline(time.Now().Add(time.Second))
+	for len(pending) > 0 {
+		var payload [mesh.MaxPacket + 1]byte
+		n, err := pad.app[1].Read(payload[:])
+		if err != nil || n != mesh.MaxPacket || !pending[payload[0]] ||
+			!bytes.Equal(payload[:n], bytes.Repeat([]byte{payload[0]}, n)) {
+			t.Fatalf("repair did not deliver the original test video exactly once; pending=%v", pending)
+		}
+		delete(pending, payload[0])
+	}
+	// A silent mesh should trigger a bounded recheck and an immediate
+	// alternate path for small messages without duplicating video.
+	host.relay.direct.Store(true)
+	host.relay.mu.Lock()
+	host.relay.meshResponse = time.Now().Add(-backupAfter)
+	host.relay.mu.Unlock()
+	ctrl := bytes.Repeat([]byte{6}, 68)
+	if host.relay.forward(mesh.Video, make([]byte, mesh.MaxPacket)) || len(host.relay.recheck) != 0 ||
+		!host.relay.forward(mesh.Control, ctrl) || len(host.relay.recheck) != 1 {
+		t.Fatal("silent mesh protection did not stay selective")
+	}
+	if err := pad.app[0].SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var got [mesh.MaxPacket]byte
+	if n, err := pad.app[0].Read(got[:]); err != nil || !bytes.Equal(ctrl, got[:n]) {
+		t.Fatal("control packet did not reach the tablet over the warm relay")
+	}
+	host.relay.receivedControl(false, true)
+	if host.relay.forward(mesh.Control, ctrl) {
+		t.Fatal("normal direct traffic should resume after a mesh response")
+	}
+	host.relay.direct.Store(false)
 	stop()
 	time.Sleep(320 * time.Millisecond)
 	for _, c := range []*client{host, pad} {

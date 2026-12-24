@@ -7,9 +7,16 @@ import Foundation
 struct DeliveryPace {
     private(set) var bps = 8_000_000
     private(set) var reports = 0, peakMS = 0
-    private var frame: UInt32 = 0, losses: UInt32 = 0
+    private(set) var frame: UInt32 = 0
+    private var losses: UInt32 = 0
     private var rate: Double = 0
     private var last = -Double.infinity, changed = -Double.infinity
+    private var clearSince: TimeInterval?
+
+    func clear(at t: TimeInterval) -> Bool {
+        guard let clearSince else { return false }
+        return t-last < 0.30 && t-clearSince >= 0.25
+    }
 
     mutating func update(_ sample: VideoDelivery, lost: UInt32, at t: TimeInterval) {
         guard sample.frame > frame, t >= last else { return }
@@ -26,9 +33,16 @@ struct DeliveryPace {
         // Frame retirements are an additional congestion hint, not a packet
         // loss percentage. Do not treat a sparse, static desktop as congestion.
         let frameLoss = Double(dropped)/Double(span)
+        if resumed || sample.delayMS >= 25 || dropped > 0 { clearSince = nil }
+        else if clearSince == nil { clearSince = t }
         if sample.delayMS > 80 || frameLoss > 0.05 {
             guard t-changed >= 0.25 else { return }
-            bps = max(1_000_000, min(bps*85/100,Int(rate*0.7)))
+            // A retired reference also retires its predictions. A sparse
+            // desktop's offered load is not the available link capacity.
+            // Keep the stronger delay response, but avoid a second collapse
+            // to near zero from the same loss already handled by feedback().
+            let measuredCut = min(bps*85/100,Int(rate*0.7))
+            bps = max(1_000_000,sample.delayMS > 80 ? measuredCut : max(bps*3/4,measuredCut))
         } else if sample.delayMS < 25 && frameLoss < 0.02 && t-changed >= 0.15
                     && !resumed && span >= 2 && rate >= Double(bps)*0.35 {
             bps = min(30_000_000,bps*108/100)
@@ -42,9 +56,27 @@ struct DeliveryPace {
 // A new instance per display. Android's loss counter spans display changes.
 struct VideoBudget {
     private(set) var delivery = DeliveryPace()
+    var relayCeiling: Int? {
+        didSet { if relayCeiling != oldValue { probeSamples = 0 } }
+    }
+    private var deliveryLimit: Int {
+        guard lightweight, let relayCeiling, relayCeiling > 0 else { return delivery.bps }
+        return min(relayCeiling,delivery.bps)
+    }
 
     mutating func receive(_ sample: VideoDelivery, at t: TimeInterval) {
+        let previous = delivery.frame
         delivery.update(sample,lost:lastLoss ?? 0,at:t)
+        guard delivery.frame > previous, fast, relayCeiling != nil else { return }
+        // A soft key request can interrupt the ACK streak even when the
+        // missing tail arrives intact. Independently verify actual traffic
+        // for three fresh receiver intervals before probing the encoder.
+        if t-probeAt >= 0.30 { probeSamples = 0 }
+        probeAt = t
+        if delivery.frame-previous >= 2 && sample.delayMS < 35
+                && sample.bytes*8000 >= wireRate*sample.intervalMS*35/100 {
+            probeSamples = min(3,probeSamples+1)
+        } else { probeSamples = 0 }
     }
 
     mutating func telemetry() -> (reports:Int, peakMS:Int) {
@@ -53,17 +85,30 @@ struct VideoBudget {
     }
 
     var encoderRate: Int {
-        lightweight ? min(bitrate,delivery.bps*84/100) : bitrate
+        lightweight ? min(bitrate,deliveryLimit*84/100) : bitrate
     }
 
-    var wireRate: Int { min(delivery.bps,max(1_000_000,bitrate*(fast ? 125 : 135)/100)) }
+    var wireRate: Int { min(deliveryLimit,max(1_000_000,bitrate*(fast ? 125 : 135)/100)) }
+
+    func hasHeadroom(at t: TimeInterval, outstanding: Int, amount: Int) -> Bool {
+        fast && !recoveringControl && cleanReceipts >= 3 && delivery.clear(at:t)
+            && t-(progressAt ?? -.infinity) < 0.15 && t-lastCut >= 0.5
+            && t-(controlAt ?? -.infinity) < 0.30
+            && outstanding+amount <= RelayWindow.fastByteLimit/2
+    }
 
     func picturePace(at t: TimeInterval, outstanding: Int, amount: Int, idr: Bool) -> Int {
-        guard !fast, !idr else { return wireRate }
+        guard !idr else { return wireRate }
+        if fast {
+            // When both feedback paths are healthy, let a larger prediction
+            // use measured headroom, without changing the encoder average.
+            guard hasHeadroom(at:t,outstanding:outstanding,amount:amount) else { return wireRate }
+            return min(deliveryLimit,wireRate*2,max(wireRate,amount*8*90))
+        }
         // On ordered fallback retain the small-picture allowance when
         // receipts are clean. It may not exceed the measured delivery pace.
         let bps = packetBudget(at:t,outstanding:outstanding,amount:amount,idr:false)
-        return min(delivery.bps,max(1_000_000,bps*135/100))
+        return min(deliveryLimit,max(1_000_000,bps*135/100))
     }
     private(set) var bitrate: Int
     let lightweight: Bool
@@ -80,9 +125,13 @@ struct VideoBudget {
     private var cleanReceipts = 0
     private var progressAt: TimeInterval?
     private var lastFastBitrate = 8_000_000
+    private var probeSamples = 0
+    private var probeAt = -Double.infinity
+    private var lastRaise = -Double.infinity
 
-    init(lightweight: Bool = false) {
+    init(lightweight: Bool = false, relayCeiling: Int? = nil) {
         self.lightweight = lightweight
+        self.relayCeiling = lightweight ? relayCeiling : nil
         bitrate = lightweight ? 650_000 : 12_000_000
     }
 
@@ -96,6 +145,7 @@ struct VideoBudget {
         healthySince = nil
         progressAt = nil
         cleanReceipts = 0
+        probeSamples = 0
         lastCut = -.infinity
     }
 
@@ -115,27 +165,37 @@ struct VideoBudget {
 
     private mutating func backOff(_ t: TimeInterval, burst: Bool = false) {
         cleanReceipts = 0
+        probeSamples = 0
         healthySince = nil
         guard t-lastCut >= 0.5 else { return }
         lastCut = t
         let floor = fast ? 1_600_000 : (lightweight ? 400_000 : 2_000_000)
-        bitrate = max(floor,burst ? bitrate/2 : bitrate*2/3)
+        // Cut from the effective target. A high uncapped estimate must
+        // not absorb the first congestion response on a limited relay.
+        let current = lightweight && relayCeiling != nil ? encoderRate : bitrate
+        bitrate = max(min(floor,current),burst ? current/2 : current*2/3)
     }
 
     mutating func feedback(_ t: TimeInterval, sent: UInt32, received: UInt32, lost: UInt32,
-                           relayBytes: Int = 0, ackDelay: TimeInterval? = nil, wantsKey: Bool = false) {
+                           relayFrames: Int? = nil, relayBytes: Int = 0,
+                           ackDelay: TimeInterval? = nil, wantsKey: Bool = false) {
         let progress = received > lastFrame
         let baseline = lastLoss ?? lost
         let loss = lost > baseline ? lost - baseline : 0
         let overdue = t-(lastFeedback ?? t) > 0.36
-        if progress || sent <= received { blockedSince = nil }
+        // A local restart retires a chain without advancing the tablet's ACK.
+        // Sequence gaps then include pictures that cannot be acknowledged.
+        let waiting = relayFrames ?? (Int(sent)-Int(received))
+        if progress || waiting <= 0 { blockedSince = nil }
         else if blockedSince == nil { blockedSince = t }
-        let nearLimit = lightweight && sent > received && sent-received >= (fast ? 16 : 10)
+        let nearLimit = lightweight && waiting >= (fast ? 16 : 10)
         // At 30 Hz a 330 ms round trip accounts for ten frames even on an
         // empty route. Hold the current quality only while real ACKs advance
         // promptly and at least half of the byte window is free.
         let ceiling = fast ? RelayWindow.fastByteLimit : RelayWindow.byteLimit
         let pressure = lightweight && relayBytes >= ceiling*3/4
+        let staleProgress = t-(progressAt ?? -.infinity) >= 0.18
+        if fast && (staleProgress || wantsKey || recoveringControl) { healthySince = nil }
         if lightweight {
             if wantsKey || pressure || loss > 0 || overdue || nearLimit || recoveringControl
                     || (progress && (ackDelay ?? .infinity) >= 0.33) {
@@ -149,19 +209,31 @@ struct VideoBudget {
         let lag = (nearLimit && (!progress || relayBytes >= ceiling/2 ||
                                 (ackDelay ?? .infinity) >= 0.36)) ||
                   (pressure && (!progress || (ackDelay ?? .infinity) >= 0.36))
-        if lag || loss > 0 || t-(blockedSince ?? t) >= 0.40 || (overdue && sent > lastFrame) {
+        if lag || loss > 0 || t-(blockedSince ?? t) >= 0.40 || (overdue && (waiting > 0 || progress)) {
             // Four missing pictures cost at least 66 ms at 60 Hz. Cut
             // once per cooldown even when several reports cover the gap.
             backOff(t,burst:loss >= 4)
         } else if nearLimit || pressure {
             healthySince = nil
-        } else if progress && !overdue {
-            if let start = healthySince, t-start >= 3 {
-                if fast { bitrate = min(24_000_000,bitrate+1_000_000) }
-                else { bitrate = lightweight ? min(8_000_000,bitrate+200_000) : min(48_000_000,bitrate+500_000) }
+            probeSamples = 0
+        } else if progress && !overdue && (!fast || cleanReceipts > 0) {
+            // A prompt, advancing ACK can be followed by an unchanged
+            // viewport/heartbeat ACK. Only real progress earns a rate raise.
+            let recovery = fast && bitrate < 8_000_000 && delivery.clear(at:t) ? 1.0 : 3.0
+            let probe = fast && relayCeiling != nil && bitrate < deliveryLimit*84/100
+                && probeSamples >= 3 && t-probeAt < 0.30 && t-max(lastRaise,lastCut) >= 0.65
+                && cleanReceipts >= 3 && (ackDelay ?? .infinity) < 0.15
+                && relayBytes < ceiling/2 && t-(controlAt ?? -.infinity) < 0.30
+            if probe || t-(healthySince ?? t) >= recovery {
+                if fast {
+                    let limit = probe ? deliveryLimit*84/100 : 24_000_000
+                    bitrate = min(limit,bitrate+1_000_000)
+                    lastRaise = t
+                    probeSamples = 0
+                } else { bitrate = lightweight ? min(8_000_000,bitrate+200_000) : min(48_000_000,bitrate+500_000) }
                 healthySince = t
             } else if healthySince == nil { healthySince = t }
-        } else if sent <= received || overdue {
+        } else if overdue || (waiting <= 0 && (!fast || staleProgress)) {
             healthySince = nil
         }
         lastLoss = lost
@@ -180,13 +252,24 @@ struct VideoBudget {
         return max(bitrate,min(640_000,bitrate*8/5))
     }
 
-    func wait(at t: TimeInterval, queued: Bool, sendingUntil: TimeInterval) -> TimeInterval {
+    func wait(at t: TimeInterval, queued: Bool, sendingUntil: TimeInterval, encoded: Bool = false,
+              overlapBytes: Int? = nil) -> TimeInterval {
         // Hold raw capture only. Keep both status and control sockets responsive.
         if (!lightweight && t-(controlAt ?? t) >= 0.30) || t-(lastFeedback ?? t) >= 0.36 { return 0.02 }
         // Overlap one hardware encode with the end of a send, never queue a
         // string of stale reference frames behind a large IDR. Recheck if
         // the sender finishes sooner than estimated.
-        let delay = queued ? 0.002 : min(0.004, max(0,sendingUntil-t-0.006))
+        // An already encoded second frame needs no hardware lead. Burning
+        // 14 ms of its 67 ms lifetime behind the writer can break the GOP.
+        // Native-size VT callbacks during a swipe averaged about 20 ms.
+        // Only a healthy, half-empty UDP window can overlap one observed
+        // encoder latency. An encoded handoff keeps its 2 ms cap.
+        var lead = fast ? (encoded ? 0.002 : 0.014) : 0.006
+        if !encoded, !queued, let bytes = overlapBytes,
+           hasHeadroom(at:t,outstanding:bytes,amount:0) {
+            lead = relayCeiling != nil ? 0.020 : 2.0/120
+        }
+        let delay = queued ? (fast ? 0.00035 : 0.002) : min(0.004, max(0,sendingUntil-t-lead))
         return max(delay,resumeAt-t)
     }
 
@@ -195,6 +278,30 @@ struct VideoBudget {
         guard let lastFeedback else { return false }
         return t-lastFeedback < 0.36
     }
+
+    // Leave part of the existing repair lifetime for the return path. Only
+    // already reserved packets count. Neither the deadline nor the retry
+    // budget changes when the target cannot be met.
+    func repairRate(at t: TimeInterval, packets: Int, deadline: TimeInterval, reserve: TimeInterval) -> Double {
+        let base = Double(wireRate)
+        guard fast, !recoveringControl, t-(controlAt ?? -.infinity) < 0.30,
+              permitsRepair(at:t), t < deadline, packets > 1 else { return base }
+        let bits = Double(packets*(VideoWire.payload+68))*8
+        let required = bits/max(0.001,deadline-t-reserve)
+        return min(Double(deliveryLimit),base*1.25,max(base,required))
+    }
+
+    // A NACK for an earlier prediction can have less time left than the
+    // current P train. Borrow at most two paced slots once per train, with
+    // scheduling margin on both deadlines. Never interrupt an IDR or TCP.
+    func repairSlots(at t: TimeInterval, packets: Int, expires: TimeInterval,
+                     finish: TimeInterval, deadline: TimeInterval) -> TimeInterval? {
+        guard fast, !recoveringControl, permitsRepair(at:t), t-(controlAt ?? -.infinity) < 0.30,
+              (1...2).contains(packets), finish-t > 0.008 else { return nil }
+        let cost = Double(packets*(VideoWire.payload+68))*8/Double(wireRate)
+        guard cost <= 0.006, finish+cost+0.005 < deadline, t+cost+0.005 < expires else { return nil }
+        return cost
+    }
 }
 
 // Charge actual UDP bytes including tags and any parity. Never bank credit
@@ -202,6 +309,31 @@ struct VideoBudget {
 struct VideoPacer {
     private var due: TimeInterval = 0
     private var group = 0
+    private var relayPaidThrough: TimeInterval = 0
+
+    // Charge the actual datagrams, including repairs and any oversized
+    // deadline exceptions. Time before an idle screen cannot be banked.
+    mutating func chargeRelay(at t: TimeInterval, bytes: Int, ceiling: Int?) {
+        guard let ceiling, ceiling > 0 else { relayPaidThrough = 0; return }
+        relayPaidThrough = max(t,relayPaidThrough) + Double(bytes)*8/Double(ceiling)
+    }
+
+    private static let ticksPerSecond: Double = {
+        var scale = mach_timebase_info_data_t()
+        mach_timebase_info(&scale)
+        return 1_000_000_000 * Double(scale.denom) / Double(scale.numer)
+    }()
+
+    // Calculate one absolute wakeup per slot. Relative sleeps include
+    // time spent descheduled between computing a delay and going to sleep.
+    // Never hold the sender lock or spin while waiting for a datagram.
+    mutating func waitForSlot(bytes: Int, rate: Double, lightweight: Bool) {
+        let start = mach_absolute_time()
+        let delay = delay(at:ProcessInfo.processInfo.systemUptime,bytes:bytes,rate:rate,lightweight:lightweight)
+        guard delay > 0 else { return }
+        let deadline = start + UInt64((delay*Self.ticksPerSecond).rounded(.up))
+        while mach_wait_until(deadline) == KERN_ABORTED {}
+    }
 
     static func relayRate(bytes: Int, idr: Bool, large: Bool, ordered: Bool, pace: Int) -> Double {
         // One scheduler for data, parity and subsequent repairs. Some hardware
@@ -209,6 +341,34 @@ struct VideoPacer {
         // by reserving enough time for the receiver's finite assembly deadline.
         let duration = large ? 0.70 : (idr ? (ordered ? 0.235 : 0.10) : (ordered ? 0.09 : 0.044))
         return max(Double(pace),Double(bytes)*8/duration)
+    }
+
+    // Spend only the short idle interval since the preceding packet's paid
+    // slot. The first delay() consumes that gap, including after repairs.
+    // Never accumulate credit across frames or accelerate a backed-up train.
+    func shortGapRate(at t: TimeInterval, bytes: Int, base: Double, delivery: Int,
+                      relayCeiling: Int? = nil, largePrediction: Bool = false) -> Double {
+        let idle = t-due
+        guard due > 0, idle > 0, idle <= 0.06, base <= Double(delivery) else { return base }
+        let bits = Double(bytes)*8
+        let duration = bits/base
+        let saved = min(idle,0.008,Double(4*(VideoWire.payload+68))*8/base,duration-1.0/90)
+        guard saved > 0 else { return base }
+        // All packets retain separate slots. A one-picture excursion is
+        // bounded by four datagrams, 8 ms, 25% and the existing 30 Mbps cap.
+        let boost = min(bits/(duration-saved),base*1.25,30_000_000)
+        // The base may already include the minimum rate required to
+        // finish before assembly expires. Do not boost that exception.
+        guard let relayCeiling, relayCeiling > 0 else { return boost }
+        // The 7.6 Mbps profile sustained 8.74 Mbps in a short Pad probe.
+        // Only reuse the immediate idle gap on a healthy, full-rate P.
+        // Keep both the long-term target and the 44 ms rescue rate intact.
+        if largePrediction, relayCeiling == 7_600_000, base == Double(relayCeiling),
+           relayPaidThrough > 0, t > relayPaidThrough {
+            let credit = min(saved,t-relayPaidThrough,0.004)
+            return min(boost,Double(delivery),8_400_000,bits/(duration-credit))
+        }
+        return max(base,min(boost,Double(relayCeiling)))
     }
 
     static func wireBytes(_ size: Int, includeParity: Bool = true) -> Int {
@@ -232,8 +392,41 @@ struct VideoPacer {
         return max(Double(bitrate)*3,bounded,bits/(idr ? 0.090 : 0.026))
     }
 
-    func finish(at t: TimeInterval, bytes: Int, rate: Double) -> TimeInterval {
-        max(t,due) + Double(bytes)*8/rate
+    // A wide prediction of at most twelve groups sends all data before
+    // parity. Move a few milliseconds to the tail without borrowing time
+    // from the next picture or any repair. The original rate still accounts
+    // for the complete train, including its last paid packet slot.
+    struct PredictionSplit {
+        let dataRate, parityRate: Double
+        let parityBytes, advanceUS: Int
+
+        init?(budget: VideoBudget, headroom: Bool, repairPending: Bool, parts: Int,
+              payload: Int, wireBytes: Int, base: Double) {
+            guard budget.lightweight, budget.fast, headroom, !repairPending,
+                  let cap = budget.relayCeiling, cap == 7_600_000, budget.wireRate == cap,
+                  budget.encoderRate == cap*84/100, base > Double(cap),
+                  (25...96).contains(parts) else { return nil }
+            let dataBytes = payload + parts*68
+            parityBytes = wireBytes-dataBytes
+            guard parityBytes > 0 else { return nil }
+            let data = Double(dataBytes)*8/base, parity = Double(parityBytes)*8/base
+            // Advance by at most 4 KiB of the original schedule. Never
+            // increase an already exceptional rate above 20 Mbps.
+            let shift = min(0.003,parity*0.65,Double(4096*8)/base,data-data/1.10,
+                            data-Double(dataBytes)*8/20_000_000)
+            guard shift > 0 else { return nil }
+            dataRate = Double(dataBytes)*8/(data-shift)
+            parityRate = Double(parityBytes)*8/(parity+shift)
+            // The last data fragment is written at the start of its slot.
+            let preceding = (parts-1)*(VideoWire.payload+68)
+            advanceUS = Int((shift*1_000_000*Double(preceding)/Double(dataBytes)).rounded())
+        }
+    }
+
+    func finish(at t: TimeInterval, bytes: Int, rate: Double, split: PredictionSplit? = nil) -> TimeInterval {
+        guard let split else { return max(t,due) + Double(bytes)*8/rate }
+        let parity = min(split.parityBytes,bytes)
+        return max(t,due) + Double(bytes-parity)*8/split.dataRate + Double(parity)*8/split.parityRate
     }
 
     mutating func delay(at t: TimeInterval, bytes: Int, rate: Double, lightweight: Bool = false) -> TimeInterval {
@@ -272,6 +465,7 @@ struct RelayWindow {
     private var peakLimit = baseFrames, extraFrames = 0, advances = 0
     private var frameWait: TimeInterval = 0, byteWait: TimeInterval = 0
     private var pending = [(id:UInt32,bytes:Int,sentAt:TimeInterval)]()
+    var inFlight: Int { pending.count }
     private(set) var bytes = 0
     private(set) var ackDelay: TimeInterval?
     private var peakCount = 0, peakBytes = 0
@@ -281,6 +475,7 @@ struct RelayWindow {
     private var keyPending = false
     private var largeKeyID: UInt32?
     private var retryAt: TimeInterval = 0
+    private var expiredPredictionAt: TimeInterval?
     private var retryDelay: TimeInterval = 1.2
     private var nextKeyRequest: TimeInterval = 0
     private var lastLoss: UInt32?
@@ -297,6 +492,13 @@ struct RelayWindow {
     private var pacedTime: TimeInterval = 0
     private var keyWait: TimeInterval = 0
     private var keyRequests = 0, refreshes = 0, keys = 0, failures = 0
+    private var largeSent = 0, largeAck = 0, largeEarly = 0, largeTimeout = 0
+    private var largePeak = 0, largeWaitMS = 0
+
+    mutating func keySample() -> (Int,Int,Int,Int,Int,Int) {
+        defer { largeSent = 0; largeAck = 0; largeEarly = 0; largeTimeout = 0; largePeak = 0; largeWaitMS = 0 }
+        return (largeSent,largeAck,largeEarly,largeTimeout,largePeak,largeWaitMS)
+    }
     private(set) var requiresKey = true
     private(set) var acknowledged: UInt32 = 0
 
@@ -307,6 +509,7 @@ struct RelayWindow {
         countPacing(t)
         paceUntil = 0; countedUntil = 0
         fast = enabled
+        expiredPredictionAt = nil
         if keyPending { lossesAtAck = nil }
         resetEstimate()
         retryDelay = initialRetry
@@ -316,6 +519,18 @@ struct RelayWindow {
 
     var blocked: Bool {
         keyPending || pending.count >= frameLimit || bytes >= byteCeiling
+    }
+
+    private var brokenReference: Bool {
+        confirmedRequest && requestedAt == acknowledged && lossAt == acknowledged
+    }
+
+    // Reserve the current prediction before admitting *one* concurrent
+    // hardware encode. Never overlap the IDR gate or an ordered relay.
+    func canOverlap(sending bytesInFlight: Int, held: Int = 0) -> Bool {
+        fast && !requiresKey && !keyPending && !brokenReference && bytesInFlight > 0 &&
+            pending.count + (held > 0 ? 2 : 1) < frameLimit && held >= 0 &&
+            bytes + bytesInFlight + held < byteCeiling
     }
 
     // An ACK may lower the target after admission but before submit().
@@ -443,12 +658,15 @@ struct RelayWindow {
             keyPending = true
         }
         if key {
+            expiredPredictionAt = nil
             keys += 1
             nextKeyRequest = t + (fast ? 0.20 : 0.45)
             clearRequest()
         }
         if pending.isEmpty { retryAt = t + retryDelay }
         if key && largeKey {
+            largeSent += 1
+            largePeak = max(largePeak,count)
             // Also gate a periodic IDR behind its own ACK. An older P ACK
             // must not release it or shorten its selective repair window.
             largeKeyID = id
@@ -470,6 +688,19 @@ struct RelayWindow {
         lossAt = nil
     }
 
+    // A busy writer can span several feedback cycles. Once the tablet has
+    // both retired a reference and requested an IDR at the same frontier,
+    // do not send another queued dependent P just to wait for an idle ACK.
+    mutating func recoverAfterSend(at t: TimeInterval) -> Bool {
+        guard fast, !keyPending, !requiresKey, !pending.isEmpty, brokenReference,
+              t >= nextKeyRequest else { return false }
+        refreshes += 1
+        countPacing(t)
+        restart()
+        observe(at:t)
+        return true
+    }
+
     mutating func feedback(_ received: UInt32, wantsKey: Bool, active: Bool, at t: TimeInterval,
                            lost: UInt32 = 0, allowFastRepair: Bool = false) -> Bool {
         defer { observe(at:t) }
@@ -484,6 +715,10 @@ struct RelayWindow {
         if pressure || t-(measuredAt ?? t) >= 0.36 { resetEstimate() }
         if let i = pending.firstIndex(where:{ $0.id == received }) {
             let delay = max(0,t-pending[i].sentAt)
+            if largeKeyID == received {
+                largeAck += 1
+                largeWaitMS = max(largeWaitMS,Int(delay*1000))
+            }
             advances += 1
             if !pressure && !keyPending && pending.count >= 8 && requestedAt == nil {
                 measure(delay,at:t)
@@ -517,20 +752,45 @@ struct RelayWindow {
             }
         }
         guard !active else { return false }
-        // On UDP the tablet retires an incomplete IDR after 140–160 ms.
+        // On UDP the tablet retires a small incomplete IDR after 140–160 ms.
         // Require evidence that the missing range includes the IDR itself,
         // not just the discarded predictions preceding it. A soft request
         // alone, stale progress or a timer cannot release the first-IDR gate.
+        // A P train cut off locally cannot finish on the tablet. Allow one
+        // fresh IDR after a receiver feedback cycle, without advancing the
+        // ACK or shortening the retry timer for a failed IDR or socket write.
         var early = false
+        if let expired = expiredPredictionAt, fast, allowFastRepair, keyPending,
+           pending.isEmpty, received >= acknowledged, lost == lastLoss,
+           t-expired >= 0.08, t >= nextKeyRequest {
+            early = true
+        }
         if keyPending, largeKeyID == nil, fast, received == acknowledged, lost == lastLoss,
            let base = lossesAtAck, lost >= base, let key = pending.first, key.id > received {
             if wantsKey { requestedAt = received }
             early = allowFastRepair && requestedAt == received && lost-base == key.id-received
                 && t-key.sentAt >= 0.24
         }
+        // For a large recovery IDR, the Pad may still be receiving repairs
+        // for up to 1.1 s. Its cumulative loss frontier can prove that the
+        // IDR has already been retired: no later P can pass this ACK gate.
+        // Require a key request at *that* frontier, after the 400 ms idle
+        // grace. Keep the ordinary timeout for startup, route changes,
+        // stale ACKs, a partial loss range and every subsequent retry.
+        if keyPending, let id = largeKeyID, fast, received > 0, received == acknowledged,
+           lost == lastLoss, let base = lossesAtAck, lost > base, id > received,
+           lost-base == id-received, let key = pending.last, key.id == id,
+           t-key.sentAt >= 0.40 {
+            if wantsKey { requestedAt = received }
+            early = allowFastRepair && requestedAt == received
+        }
         let stalled = (keyPending || !pending.isEmpty) && t >= retryAt
         guard early || stalled || (confirmedRequest && !keyPending && t >= nextKeyRequest) else { return false }
-        if keyPending {
+        if let id = largeKeyID, let key = pending.last, key.id == id {
+            if stalled { largeTimeout += 1 } else { largeEarly += 1 }
+            largeWaitMS = max(largeWaitMS,Int((t-key.sentAt)*1000))
+        }
+        if keyPending && !(early && expiredPredictionAt != nil) {
             lossesAtAck = nil
             retryDelay = min(2.4,retryDelay*2)
         }
@@ -542,11 +802,13 @@ struct RelayWindow {
 
     // A partially sent IDR cannot be acknowledged. Never start an immediate
     // re-encode loop if a large picture missed its transport deadline.
-    mutating func failed(at t: TimeInterval) {
+    mutating func failed(at t: TimeInterval, expiredPrediction: Bool = false) {
         failures += 1
+        let canRefresh = expiredPrediction && fast && acknowledged > 0 && !keyPending && !requiresKey
         lossesAtAck = nil
         countPacing(t)
         restart()
+        if canRefresh { expiredPredictionAt = t }
         keyPending = true
         requiresKey = false
         retryAt = t + retryDelay
@@ -554,6 +816,7 @@ struct RelayWindow {
     }
 
     private mutating func restart() {
+        expiredPredictionAt = nil
         largeKeyID = nil
         resetEstimate()
         clearRequest()
@@ -573,7 +836,10 @@ struct RelayKeyRepair {
     let expires: TimeInterval
     private var packets: [Data?]
     private var attempts: [UInt8]
+    private var queued = Set<Int>()
+    var queuedCount: Int { queued.count }
     private var remaining: Int
+    private(set) var unsent = 0, duplicates = 0
     private var nextRequest: TimeInterval = 0
     private(set) var nextBatch: TimeInterval = 0
 
@@ -597,20 +863,151 @@ struct RelayKeyRepair {
               mask != 0, mask.nonzeroBitCount <= 16, base + 64-mask.leadingZeroBitCount <= packets.count else { return [] }
         var bits = mask
         var indices = [Int]()
-        while bits != 0 && remaining > 0 {
+        while bits != 0 && queued.count < remaining {
             let index = base + bits.trailingZeroBitCount
             bits &= bits-1
             guard attempts[index] < 2 else { continue }
-            attempts[index] += 1
-            remaining -= 1
+            // The three stripes are interleaved. A higher index reaching
+            // sendto does not imply any of the preceding slots were sent.
+            guard packets[index] != nil else { unsent += 1; continue }
+            guard queued.insert(index).inserted else { duplicates += 1; continue }
             indices.append(index)
         }
         if !indices.isEmpty { nextRequest = t + 0.020 }
         return indices
     }
 
+    mutating func sent(_ index: Int) {
+        guard queued.remove(index) != nil else { return }
+        attempts[index] += 1
+        remaining -= 1
+    }
+
+    mutating func release(_ indices: ArraySlice<Int>) { queued.subtract(indices) }
     mutating func beginBatch(at t: TimeInterval) { nextBatch = t + 0.020 }
     func packet(at index: Int) -> Data? { packets[index] }
+}
+
+// A lost prediction can otherwise trigger a multi-hundred KB IDR. Retain
+// at most eight complete sets of 32 sealed data fragments, never parity.
+struct PredictionRepair {
+    static let maxParts = 32
+    private struct Entry {
+        let frame: UInt32
+        let deadline: TimeInterval
+        let packets: [Data]
+        var requested = false
+    }
+    private var recent = [Entry]()
+    private var nextRequest: TimeInterval = 0
+
+    func repairPending(at t: TimeInterval) -> Bool {
+        recent.contains { $0.requested && t < $0.deadline }
+    }
+
+    mutating func remember(_ frame: UInt32, packets: [Data], at t: TimeInterval) {
+        recent.removeAll { t >= $0.deadline || frame &- $0.frame >= 8 }
+        guard (1...Self.maxParts).contains(packets.count),
+              !packets.contains(where:{ $0.isEmpty }) else { return }
+        recent.append(Entry(frame:frame,deadline:t+0.18,packets:packets))
+    }
+
+    mutating func acknowledge(_ frame: UInt32, at t: TimeInterval) {
+        recent.removeAll { $0.frame <= frame || t >= $0.deadline }
+    }
+
+    mutating func reserve(_ frame: UInt32, base: Int, mask: UInt64, at t: TimeInterval) -> [Int] {
+        guard t >= nextRequest, base == 0, mask != 0, mask.nonzeroBitCount <= 8,
+              let i = recent.firstIndex(where:{ $0.frame == frame }),
+              !recent[i].requested, t < recent[i].deadline else { return [] }
+        // 0xff is the old whole-frame request. Never map it onto just the
+        // first stripe of a larger picture, or send a partial invalid mask.
+        let count = recent[i].packets.count
+        guard mask == 0xff ? count <= 8 : mask >> count == 0 else { return [] }
+        let indices = recent[i].packets.indices.filter { mask & (1 << $0) != 0 }
+        if !indices.isEmpty {
+            recent[i].requested = true
+            nextRequest = t+0.020
+        }
+        return indices
+    }
+
+    func packet(_ frame: UInt32, index: Int, at t: TimeInterval) -> Data? {
+        guard let entry = recent.first(where:{ $0.frame == frame }), entry.requested,
+              t < entry.deadline, entry.packets.indices.contains(index) else { return nil }
+        return entry.packets[index]
+    }
+}
+
+// Attribute elapsed time from a refused encode to the next check, including
+// dispatch latency. Split an open wait at each sample without counting it twice.
+struct AdmissionWaits {
+    enum Reason: Int, CaseIterable { case window, writer, queued, tail, paced, feedback }
+    private var seconds = [TimeInterval](repeating:0,count:Reason.allCases.count)
+    private var reason: Reason?
+    private var since: TimeInterval = 0
+
+    mutating func mark(_ next: Reason?, at t: TimeInterval) {
+        if let reason { seconds[reason.rawValue] += max(0,t-since) }
+        reason = next
+        since = t
+    }
+
+    mutating func sample(at t: TimeInterval) -> (Int,Int,Int,Int,Int,Int) {
+        mark(reason,at:t)
+        func milliseconds(_ reason: Reason) -> Int {
+            let i = reason.rawValue
+            defer { seconds[i] = 0 }
+            return Int((seconds[i]*1000).rounded())
+        }
+        return (milliseconds(.window),milliseconds(.writer),milliseconds(.queued),
+                milliseconds(.tail),milliseconds(.paced),milliseconds(.feedback))
+    }
+}
+
+// Stop the data timer at the last source fragment. Optional trailing
+// parity is still charged to the writer and to the normal byte counters.
+struct PredictionTiming {
+    typealias Counters = (Int,Int,Int,Int,Int,Int)
+    typealias Sample = (train: Counters, burst: Counters, split: Counters)
+    private var total = 0, large = 0, slow = 0, peakMS = 0, peakBytes = 0, wide = 0
+    private var elapsedUS = 0, over64 = 0, boosted = 0, savedUS = 0, rescued = 0
+    private var splitCount = 0, advanceUS = 0, splitUS = 0, splitBytes = 0
+    private var largePayload = 0, totalPayload = 0
+
+    mutating func completed(parts: Int, payload: Int, wireBytes: Int, elapsed: TimeInterval, extended: Bool,
+                            pace: Int, base: Double, rate: Double, split: VideoPacer.PredictionSplit?) {
+        total += 1
+        totalPayload += payload
+        guard parts > 24 else { return }
+        large += 1
+        largePayload += payload
+        let us = Int((elapsed*1_000_000).rounded())
+        elapsedUS += us
+        if let split {
+            splitCount += 1
+            advanceUS += split.advanceUS
+            splitUS += us
+            splitBytes += wireBytes
+        }
+        if parts > 64 { over64 += 1 }
+        if base > Double(pace) { rescued += 1 }
+        if rate > base {
+            boosted += 1
+            savedUS += Int((Double(wireBytes)*8_000_000*(1/base-1/rate)).rounded())
+        }
+        if elapsed >= 0.033 { slow += 1 }
+        peakMS = max(peakMS,Int(elapsed*1000))
+        peakBytes = max(peakBytes,wireBytes)
+        if extended { wide += 1 }
+    }
+
+    mutating func sample() -> Sample {
+        defer { self = Self() }
+        return ((total,large,slow,peakMS,peakBytes,wide),
+                (large,elapsedUS,over64,boosted,savedUS,rescued),
+                (splitCount,advanceUS,splitUS,splitBytes,largePayload,totalPayload))
+    }
 }
 
 // The capture callback is never allowed to wait for network I/O. Keep a
@@ -632,22 +1029,41 @@ final class VideoSender: @unchecked Sendable {
     private var waitingForKey = true
     private var active = false
     private var sendingUntil: TimeInterval = 0
+    private var sendingPrediction = 0
     private var stopped = false
     private var until: TimeInterval = 0
     private var id: UInt32 = 0
     private var lastSent: UInt32 = 0
+    // A single serial writer can have only one complete data train whose
+    // optional parity tail has not settled. Never infer this from id alone.
+    private var tail: (frame:UInt32, written:TimeInterval, bytes:Int, key:Bool, large:Bool)?
+    private var lastDataAt: TimeInterval = 0
     private var completePictureSent = false
     private var budget: VideoBudget
     private var repairCache: RelayKeyRepair?
+    private var predictions = PredictionRepair()
+    private struct UrgentRepair {
+        let frame: UInt32
+        let indices: [Int]
+        let deadline: TimeInterval
+    }
+    private var urgentRepair: UrgentRepair?
+    private var unsent = 0, duplicates = 0, reserved = 0, repairWaitMS = 0
+    private var predictionRequests = 0, predictionPackets = 0
     private let lightweight: Bool
     private var requestedFast = false
     private var window = RelayWindow()
+    // A loss can be confirmed while VT is still encoding the old prediction.
+    // Reject that prediction without queuing another request for the same IDR.
+    private var refreshRequested = false
     private var admittedLimit = 0
     private var firstAck = false
     private var pacer = VideoPacer() // accessed only on the serial output queue
     private var sentAt: TimeInterval = 0
     private var frames = 0, totalBytes = 0, drops = 0, resolution = ""
     private var packetSeconds: TimeInterval = 0
+    private var predictionTiming = PredictionTiming()
+    private var admission = AdmissionWaits()
     private var repairedPackets = 0, oversizedKeys = 0, largestKey = 0
     #if VIDEO_TEST && DEVICE_TEST
     private var simulatedBurst = ProcessInfo.processInfo.environment["TOUCHLAB_PROBE_BURST"] == "1" ? 3 : 0
@@ -668,6 +1084,13 @@ final class VideoSender: @unchecked Sendable {
     deinit { _ = Darwin.close(fd) }
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
+    // Exact sent IDs, including gaps where a partially transmitted frame
+    // was abandoned. Accessed under the existing sender lock.
+    private var sentIDs = [UInt32](repeating:0,count:512)
+    func transmitted(_ number: UInt32) -> Bool {
+        lock.withLock { !stopped && number > 0 && sentIDs[Int(number % 512)] == number }
+    }
+
     var hasSentFrame: Bool {
         lock.lock(); defer { lock.unlock() }
         return !stopped && completePictureSent && (!lightweight || firstAck)
@@ -677,11 +1100,12 @@ final class VideoSender: @unchecked Sendable {
         return (lastSent > 0,firstAck)
     }
 
-    func setFast(_ enabled: Bool) {
+    func setFast(_ enabled: Bool, relayCeiling: Int? = nil) {
         lock.withLock {
             // Route is outside the sealed TLV1 datagram. Neither the epoch
             // nor the ciphertext changes when the helper changes transport.
             requestedFast = lightweight && enabled
+            budget.relayCeiling = lightweight ? relayCeiling : nil
         }
     }
 
@@ -694,6 +1118,14 @@ final class VideoSender: @unchecked Sendable {
     }
 
     func encodingLimit() -> (wait: TimeInterval, bitrate: Int, fast: Bool) {
+        admissionLimit(encoded:false)
+    }
+
+    func handoffLimit() -> (wait: TimeInterval, bitrate: Int, fast: Bool) {
+        admissionLimit(encoded:true)
+    }
+
+    private func admissionLimit(encoded: Bool) -> (wait: TimeInterval, bitrate: Int, fast: Bool) {
         lock.lock(); defer { lock.unlock() }
         let t = now
         // Switch at the next raw surface, never between admission and the
@@ -704,12 +1136,73 @@ final class VideoSender: @unchecked Sendable {
         }
         // Retain only the latest raw surface while the relay drains. Never
         // spend encoder work or fill the local queue with extra P pictures.
-        if lightweight && window.blocked { return (window.retryInterval,budget.encoderRate,budget.fast) }
-        if lightweight && active { return (0.002,budget.encoderRate,budget.fast) }
-        let wait = budget.wait(at:t,queued:!pending.isEmpty,sendingUntil:sendingUntil)
-        let delay = stopped ? 0.05 : max(wait,lightweight ? window.pacingDelay(at:t) : 0)
+        if lightweight && window.blocked {
+            admission.mark(.window,at:t)
+            return (window.retryInterval,budget.encoderRate,budget.fast)
+        }
+        if lightweight && active && (!requestedFast || !window.canOverlap(sending:sendingPrediction)) {
+            admission.mark(pending.isEmpty ? .writer : .queued,at:t)
+            return (budget.fast && !pending.isEmpty ? 0.00035 : 0.002,budget.encoderRate,budget.fast)
+        }
+        let overlap = requestedFast && sendingPrediction > 0 ? window.bytes+sendingPrediction : nil
+        let wait = budget.wait(at:t,queued:!pending.isEmpty,sendingUntil:sendingUntil,encoded:encoded,
+                               overlapBytes:overlap)
+        let pace = lightweight && !stopped ? window.pacingDelay(at:t) : 0
+        let delay = stopped ? 0.05 : max(wait,pace)
+        if lightweight {
+            // Query the same budget without a writer to isolate feedback/recovery.
+            if stopped || delay == 0 { admission.mark(nil,at:t) }
+            else if pace > wait { admission.mark(.paced,at:t) }
+            else if budget.wait(at:t,queued:false,sendingUntil:0) >= wait { admission.mark(.feedback,at:t) }
+            else { admission.mark(pending.isEmpty ? .tail : .queued,at:t) }
+        }
         if lightweight && delay == 0 { admittedLimit = window.frameLimit }
         return (delay,budget.encoderRate,budget.fast)
+    }
+
+    // Speculative VT work never owns a network slot. Only overlap a second
+    // prediction on a confirmed fast path, with a short writer tail at most.
+    // The completed frame must acquire its own grant through encodingLimit.
+    func lookaheadRate(_ heldBytes: Int) -> Int? {
+        lock.withLock {
+            let t = now
+            guard lightweight, !stopped, requestedFast, budget.fast, firstAck,
+                  !waitingForKey, !refreshRequested,
+                  budget.permitsRepair(at:t),
+                  budget.wait(at:t,queued:false,sendingUntil:sendingUntil,
+                              overlapBytes:window.bytes+sendingPrediction) == 0 else { return nil }
+            var sending = sendingPrediction
+            var held = 0
+            if heldBytes != 0 || !pending.isEmpty {
+                // Count one small P either awaiting handoff or just queued
+                // before drain() starts. Never speculate across both.
+                guard urgentRepair == nil, (repairCache?.queuedCount ?? 0) == 0 else { return nil }
+                let payload: Int
+                if heldBytes != 0 {
+                    guard pending.isEmpty, active, sending > 0, sendingUntil-t <= 0.012 else { return nil }
+                    payload = heldBytes
+                } else {
+                    guard active, sending > 0 || sendingUntil == 0, sendingUntil-t <= 0.002, pending.count == 1,
+                          let next = pending.first, !next.idr, t-next.created < 0.002 else { return nil }
+                    payload = next.bytes.count
+                }
+                guard (1...8*VideoWire.payload).contains(payload) else { return nil }
+                let cost = VideoPacer.wireBytes(payload)
+                let duration = Double(cost*8)/Double(budget.wireRate)
+                guard duration <= 0.012, max(0,sendingUntil-t)+duration <= 2.0/120,
+                      budget.hasHeadroom(at:t,outstanding:window.bytes+sending,amount:cost) else { return nil }
+                if sending == 0 { sending = cost } else { held = cost }
+            } else if active {
+                guard sending > 0 else { return nil }
+                if sendingUntil-t > 0.012 {
+                    guard budget.relayCeiling != nil, urgentRepair == nil, sendingUntil-t <= 2.0/120,
+                          budget.hasHeadroom(at:t,outstanding:window.bytes,amount:sending) else { return nil }
+                }
+            }
+            guard window.canOverlap(sending:max(1,sending),held:held),
+                  window.bytes + sending + held < RelayWindow.fastByteLimit/2 else { return nil }
+            return budget.encoderRate
+        }
     }
 
     func control(_ t: TimeInterval, recovering: Bool) {
@@ -717,18 +1210,50 @@ final class VideoSender: @unchecked Sendable {
         budget.control(t,recovering:recovering)
     }
 
+    // Caller holds the sender lock. Invalidate both the packet store and
+    // the serial writer's reservation before changing reference chains.
+    private func clearPredictions() {
+        predictions = PredictionRepair()
+        urgentRepair = nil
+    }
+
     func renew(_ t: TimeInterval, received: UInt32, lost: UInt32 = 0, wantsKey: Bool = false) {
         lock.lock()
         guard !stopped else { lock.unlock(); return }
-        if repairCache?.frame == received || !budget.permitsRepair(at:t) { repairCache = nil }
+        if lightweight && received > lastSent {
+            // Publish on demand so this ACK takes the normal feedback path
+            // exactly once. An impossible ACK cannot retire a repair cache.
+            guard let tail, received == tail.frame, t >= tail.written, t < until else {
+                lock.unlock(); return
+            }
+            window.sent(received,bytes:tail.bytes,key:tail.key,at:tail.written,largeKey:tail.large)
+            lastSent = received
+            lastDataAt = tail.written
+            self.tail = nil
+        } else if lightweight && received != 0 && received == lastSent && t < lastDataAt {
+            // A pre-completion report could have waited behind the drain lock.
+            lock.unlock(); return
+        }
+        if !budget.permitsRepair(at:t) {
+            repairCache = nil
+            clearPredictions()
+        } else if repairCache?.frame == received { repairCache = nil }
         until = t + 0.9
         if lightweight {
-            let allowFast = requestedFast && budget.fast && budget.wait(at:t,queued:false,sendingUntil:0) == 0
+            let allowFast = requestedFast && budget.fast && (repairCache?.queuedCount ?? 0) == 0
+                && budget.wait(at:t,queued:false,sendingUntil:0) == 0
             let refresh = window.feedback(received,wantsKey:wantsKey,active:active,at:t,lost:lost,
                                           allowFastRepair:allowFast)
-            if refresh { repairCache = nil }
+            if refresh {
+                refreshRequested = true
+                repairCache = nil
+                clearPredictions()
+            } else {
+                predictions.acknowledge(window.acknowledged,at:t)
+                if let job = urgentRepair, job.frame <= window.acknowledged { urgentRepair = nil }
+            }
             firstAck = window.acknowledged > 0
-            budget.feedback(t,sent:lastSent,received:window.acknowledged,lost:lost,
+            budget.feedback(t,sent:lastSent,received:window.acknowledged,lost:lost,relayFrames:window.inFlight,
                             relayBytes:window.bytes,ackDelay:window.ackDelay,wantsKey:wantsKey)
             lock.unlock()
             if refresh { needKey() }
@@ -746,18 +1271,69 @@ final class VideoSender: @unchecked Sendable {
         lock.lock()
         stopped = true
         repairCache = nil
+        clearPredictions()
         pending.removeAll()
         lock.unlock()
     }
 
     // The UI/feedback queue only validates and reserves a bounded batch.
-    // Requests arriving during fragmentation run behind the current send.
+    // The serial writer may claim a short prediction repair between packets.
+    // The queued fallback checks ownership to prevent a second transmission.
     func repair(frame: UInt32, base: Int, mask: UInt64, at t: TimeInterval) {
         lock.lock(); defer { lock.unlock() }
-        guard canRepair(frame,at:now),
-              let indices = repairCache?.reserve(frame:frame,base:base,mask:mask,at:t),
-              !indices.isEmpty else { return }
-        queue.async { [weak self] in self?.sendRepair(frame,indices) }
+        guard lightweight, !stopped, t < until, budget.permitsRepair(at:t) else { return }
+        if frame == repairCache?.frame {
+            guard canRepair(frame,at:now) else { return }
+            let before = (repairCache?.unsent ?? 0,repairCache?.duplicates ?? 0)
+            let indices = repairCache?.reserve(frame:frame,base:base,mask:mask,at:t) ?? []
+            unsent += (repairCache?.unsent ?? 0)-before.0
+            duplicates += (repairCache?.duplicates ?? 0)-before.1
+            guard !indices.isEmpty else { return }
+            reserved += indices.count
+            queue.async { [weak self] in self?.sendRepair(frame,indices,requested:t) }
+        } else if budget.fast && requestedFast && frame > window.acknowledged {
+            let indices = predictions.reserve(frame,base:base,mask:mask,at:t)
+            guard !indices.isEmpty else { return }
+            predictionRequests += 1
+            let deadline = t+0.04
+            if indices.count <= 2 && sendingPrediction > 0 && urgentRepair == nil {
+                urgentRepair = UrgentRepair(frame:frame,indices:indices,deadline:deadline)
+                queue.async { [weak self] in
+                    guard let self else { return }
+                    self.lock.lock()
+                    guard self.urgentRepair?.frame == frame else { self.lock.unlock(); return }
+                    self.urgentRepair = nil
+                    self.lock.unlock()
+                    self.sendPrediction(frame,indices,deadline:deadline)
+                }
+            } else {
+                queue.async { [weak self] in self?.sendPrediction(frame,indices,deadline:deadline) }
+            }
+        }
+    }
+
+    private func prediction(_ frame: UInt32, index: Int, deadline: TimeInterval) -> Data? {
+        let t = now
+        guard !stopped, budget.fast, requestedFast, t < until, t < deadline,
+              budget.permitsRepair(at:t) else { return nil }
+        return predictions.packet(frame,index:index,at:t)
+    }
+
+    private func sendPrediction(_ frame: UInt32, _ indices: [Int], deadline: TimeInterval) {
+        for (offset,index) in indices.enumerated() {
+            lock.lock()
+            guard let packet = prediction(frame,index:index,deadline:deadline) else { lock.unlock(); return }
+            let rate = budget.repairRate(at:now,packets:indices.count-offset,deadline:deadline,reserve:0.016)
+            lock.unlock()
+            pacer.waitForSlot(bytes:packet.count,rate:rate,lightweight:true)
+            lock.lock()
+            defer { lock.unlock() }
+            guard prediction(frame,index:index,deadline:deadline) != nil else { return }
+            pacer.woke(at:now,bytes:packet.count,rate:rate)
+            guard write(packet) else { return }
+            totalBytes += packet.count
+            predictionPackets += 1
+        }
     }
 
     private func canRepair(_ frame: UInt32, at t: TimeInterval) -> Bool {
@@ -769,30 +1345,38 @@ final class VideoSender: @unchecked Sendable {
         return true
     }
 
-    private func sendRepair(_ frame: UInt32,_ indices: [Int]) {
+    private func sendRepair(_ frame: UInt32,_ indices: [Int], requested: TimeInterval) {
         lock.lock()
         let start = now
         guard canRepair(frame,at:start), let next = repairCache?.nextBatch else { lock.unlock(); return }
         if start < next {
             lock.unlock()
-            queue.asyncAfter(deadline:.now()+(next-start)) { [weak self] in self?.sendRepair(frame,indices) }
+            queue.asyncAfter(deadline:.now()+(next-start)) { [weak self] in self?.sendRepair(frame,indices,requested:requested) }
             return
         }
         repairCache?.beginBatch(at:start)
+        repairWaitMS = max(repairWaitMS, Int((start-requested)*1000))
         lock.unlock()
-        for index in indices {
+        for (offset,index) in indices.enumerated() {
             lock.lock()
-            guard canRepair(frame,at:now), let packet = repairCache?.packet(at:index) else { lock.unlock(); return }
-            let rate = Double(budget.wireRate)
+            guard canRepair(frame,at:now), let cache = repairCache, let packet = cache.packet(at:index) else {
+                lock.unlock(); return
+            }
+            let rate = requestedFast
+                ? budget.repairRate(at:now,packets:cache.queuedCount,deadline:cache.expires,reserve:0.06)
+                : Double(budget.wireRate)
             lock.unlock()
-            let delay = pacer.delay(at:now,bytes:packet.count,rate:rate,lightweight:true)
-            if delay > 0 { usleep(useconds_t((delay*1_000_000).rounded(.up))) }
+            pacer.waitForSlot(bytes:packet.count,rate:rate,lightweight:true)
             lock.lock()
             defer { lock.unlock() }
             let t = now
             guard canRepair(frame,at:t) else { return }
             pacer.woke(at:t,bytes:packet.count,rate:rate)
-            guard write(packet) else { return }
+            guard write(packet) else {
+                repairCache?.release(indices[offset...])
+                return
+            }
+            repairCache?.sent(index)
             totalBytes += packet.count
             repairedPackets += 1
         }
@@ -802,11 +1386,15 @@ final class VideoSender: @unchecked Sendable {
     private func write(_ packet: Data) -> Bool {
         var sa = target.socketAddress
         let size = socklen_t(MemoryLayout<sockaddr_in>.size)
-        return withUnsafePointer(to:&sa) { ptr in
+        let sent = withUnsafePointer(to:&sa) { ptr in
             ptr.withMemoryRebound(to:sockaddr.self,capacity:1) { addr in
                 packet.withUnsafeBytes { Darwin.sendto(fd,$0.baseAddress,packet.count,0,addr,size) == packet.count }
             }
         }
+        if sent && lightweight {
+            pacer.chargeRelay(at:now,bytes:packet.count,ceiling:budget.relayCeiling)
+        }
+        return sent
     }
 
     func sample() -> (Int,Int,Int,String) {
@@ -835,6 +1423,25 @@ final class VideoSender: @unchecked Sendable {
         return Int(packetSeconds*1000)
     }
 
+    func predictionSample() -> PredictionTiming.Sample {
+        lock.withLock { predictionTiming.sample() }
+    }
+
+    func admissionSample() -> (Int,Int,Int,Int,Int,Int) {
+        lock.withLock { admission.sample(at:now) }
+    }
+
+    func repairSample() -> (unsent:Int,duplicates:Int,reserved:Int,waitMS:Int,requests:Int,packets:Int) {
+        lock.lock(); defer { lock.unlock() }
+        defer {
+            unsent = 0; duplicates = 0; reserved = 0; repairWaitMS = 0
+            predictionRequests = 0; predictionPackets = 0
+        }
+        return (unsent,duplicates,reserved,repairWaitMS,predictionRequests,predictionPackets)
+    }
+
+    func keySample() -> (Int,Int,Int,Int,Int,Int) { lock.withLock { window.keySample() } }
+
     func recoverySample() -> (requests:Int,refreshes:Int,keys:Int,failures:Int,keyMS:Int,paceMS:Int) {
         lock.lock(); defer { lock.unlock() }
         return window.recovery(at:now)
@@ -850,14 +1457,17 @@ final class VideoSender: @unchecked Sendable {
         guard !stopped else { lock.unlock(); return }
         let reserved = admittedLimit
         admittedLimit = 0
-        if lightweight && (active || window.rejectsEncoded(admittedLimit:reserved) || (window.requiresKey && !idr)) {
+        let busy = active && (reserved == 0 || !pending.isEmpty || sendingPrediction == 0)
+        if lightweight && (busy || window.rejectsEncoded(admittedLimit:reserved) || (window.requiresKey && !idr)) {
             drops += 1
-            let retry = !active && !window.blocked && window.requiresKey
+            let retry = !active && !window.blocked && window.requiresKey && !refreshRequested
+            if retry { refreshRequested = true }
             lock.unlock()
             if retry { needKey() }
             return
         }
         if idr {
+            refreshRequested = false
             drops += pending.count
             pending.removeAll(keepingCapacity:true)
             waitingForKey = false
@@ -892,6 +1502,18 @@ final class VideoSender: @unchecked Sendable {
             var remaining = VideoPacer.wireBytes(item.bytes.count,includeParity:parityEnabled)
             let started = now
             let largeKey = lightweight && item.idr && item.bytes.count > 32*VideoWire.payload
+            // Reserve the entire train for overlap independently of caching.
+            let prediction = lightweight && !item.idr && budget.fast
+            let parts = (item.bytes.count+VideoWire.payload-1)/VideoWire.payload
+            // On a complete path the Pad can decode before parity.
+            let wide = prediction && requestedFast && parts > 24
+            let cachePrediction = prediction && parts <= PredictionRepair.maxParts
+            sendingPrediction = prediction ? remaining : 0
+            // Striped transmission visits 0,8,16,1... The mask refers to
+            // logical indices, so appending in send order would replay a
+            // different fragment. Empty slots disqualify incomplete sets.
+            var dataPackets = [Data](repeating:Data(),count:cachePrediction ? parts : 0)
+            if item.idr { clearPredictions() }
             if largeKey {
                 repairCache = RelayKeyRepair(frame:frame,size:item.bytes.count,at:started)
                 queue.asyncAfter(deadline:.now()+1.1) { [weak self] in
@@ -903,25 +1525,39 @@ final class VideoSender: @unchecked Sendable {
             }
             let bitrate = budget.encoderRate
             let pace = budget.picturePace(at:started,outstanding:window.bytes,amount:remaining,idr:item.idr)
-            let rate = lightweight
+            let baseRate = lightweight
                 ? VideoPacer.relayRate(bytes:remaining,idr:item.idr,large:largeKey,ordered:ordered,pace:pace)
                 : VideoPacer.rate(size:item.bytes.count,idr:item.idr,bitrate:bitrate)
+            let headroom = prediction && requestedFast &&
+                budget.hasHeadroom(at:started,outstanding:window.bytes,amount:remaining)
+            let rate = headroom
+                ? pacer.shortGapRate(at:started,bytes:remaining,base:baseRate,delivery:budget.delivery.bps,
+                                     relayCeiling:budget.relayCeiling,
+                                     largePrediction:wide && budget.wireRate == budget.relayCeiling)
+                : baseRate
+            let split = wide ? VideoPacer.PredictionSplit(
+                budget:budget,headroom:headroom,
+                repairPending:urgentRepair != nil || (repairCache?.queuedCount ?? 0) > 0 ||
+                    predictions.repairPending(at:started),
+                parts:parts,payload:item.bytes.count,wireBytes:remaining,base:baseRate) : nil
             if lightweight && item.idr {
                 largestKey = max(largestKey,remaining)
                 if rate > Double(budget.wireRate) { oversizedKeys += 1 }
             }
-            sendingUntil = pacer.finish(at:started,bytes:remaining,rate:rate)
+            sendingUntil = pacer.finish(at:started,bytes:remaining,rate:rate,split:split)
             lock.unlock()
             var amount = 0
             let lifetime = ordered ? (item.idr ? 0.32 : 0.14) : (item.idr ? 0.138 : 0.067)
             let deadline = item.created + (largeKey ? 0.86 : lifetime)
             var sentAllData = false
+            var expiredPrediction = false
+            var interleaved = false
             let success = wire.fragments(item.bytes,id:id,keyframe:item.idr,width:item.width,height:item.height,
-                                         includeParity:parityEnabled) {
+                                         includeParity:parityEnabled,widePrediction:wide) {
                 packet,index,parity in
                 remaining -= packet.count
-                let delay = self.pacer.delay(at:self.now,bytes:packet.count,rate:rate,lightweight:self.lightweight)
-                if delay > 0 { usleep(useconds_t((delay*1_000_000).rounded(.up))) }
+                let packetRate = parity ? (split?.parityRate ?? rate) : (split?.dataRate ?? rate)
+                self.pacer.waitForSlot(bytes:packet.count,rate:packetRate,lightweight:self.lightweight)
                 #if VIDEO_TEST && (DEVICE_TEST || BURST_TEST)
                 if self.simulatedBurst > 0 && item.bytes.count > 32*VideoWire.payload {
                     self.simulatedBurst -= 1
@@ -936,53 +1572,116 @@ final class VideoSender: @unchecked Sendable {
                     return true
                 }
                 #endif
+                var repair: UrgentRepair?
                 self.lock.lock()
-                defer { self.lock.unlock() }
+                defer {
+                    self.lock.unlock()
+                    if let repair { self.sendPrediction(repair.frame,repair.indices,deadline:repair.deadline) }
+                }
                 let time = self.now
-                guard !self.stopped, time < self.until, time < deadline,
+                guard !self.stopped, time < self.until,
                       !largeKey || self.budget.permitsRepair(at:time) else { return false }
-                self.pacer.woke(at:time,bytes:packet.count,rate:rate)
-                self.sendingUntil = self.pacer.finish(at:time,bytes:remaining,rate:rate)
+                guard time < deadline else {
+                    expiredPrediction = prediction && self.requestedFast && !sentAllData
+                    return false
+                }
+                self.pacer.woke(at:time,bytes:packet.count,rate:packetRate)
+                self.sendingUntil = self.pacer.finish(at:time,bytes:remaining,rate:rate,split:split)
                 guard self.write(packet) else { return false }
+                amount += packet.count
                 if largeKey && !parity { self.repairCache?.save(packet,index:index) }
+                if cachePrediction && !parity { dataPackets[index] = packet }
                 // A receiver can present immediately after the last data
                 // packet, while the optional final parity packet is paced.
                 // Publish readiness under the send lock before a tap arrives.
                 if !parity && (index+1)*VideoWire.payload >= item.bytes.count {
                     self.completePictureSent = true
                     sentAllData = true
+                    let written = self.now
+                    if self.lightweight { self.tail = (frame,written,amount,item.idr,largeKey) }
+                    if prediction {
+                        self.predictionTiming.completed(parts:parts,payload:item.bytes.count,wireBytes:amount+remaining,
+                                                        elapsed:written-started,extended:wide,
+                                                        pace:pace,base:baseRate,rate:rate,split:split)
+                    }
+                } else if parity {
+                    self.tail?.bytes = amount
                 }
-                amount += packet.count
+                if prediction, !sentAllData, !interleaved, let job = self.urgentRepair,
+                   self.requestedFast, self.pending.isEmpty, job.frame < frame,
+                   job.frame > self.window.acknowledged,
+                   let cost = self.budget.repairSlots(at:time,packets:job.indices.count,expires:job.deadline,
+                                                     finish:self.sendingUntil,deadline:min(deadline,self.until)) {
+                    self.sendingUntil += cost
+                    self.urgentRepair = nil
+                    interleaved = true
+                    repair = job
+                }
                 return true
             }
             lock.lock()
             sendingUntil = 0
+            sendingPrediction = 0
             totalBytes += amount
             if lightweight { packetSeconds += now-started }
             // A late optional parity tail cannot invalidate a complete picture.
-            if success || (lightweight && sentAllData && !stopped) {
+            if !stopped && (success || (lightweight && sentAllData)) {
                 completePictureSent = true
-                lastSent = id
                 sentAt = now
                 if lightweight {
-                    window.sent(id,bytes:amount,key:item.idr,at:sentAt,largeKey:largeKey)
+                    // An ACK during parity already released this frame. Charge
+                    // the actual tail to totalBytes, never reopen its window.
+                    if lastSent != frame {
+                        lastDataAt = tail?.written ?? sentAt
+                        // An oversized frame contributes no packets, but
+                        // still ages older entries out of the reorder window.
+                        if prediction && requestedFast {
+                            predictions.remember(frame,packets:dataPackets,at:sentAt)
+                        }
+                        window.sent(frame,bytes:amount,key:item.idr,at:sentAt,largeKey:largeKey)
+                    }
                     if !item.idr { window.pace(start:item.created,end:sentAt,amount:amount,bitrate:bitrate) }
                 }
+                lastSent = frame
+                sentIDs[Int(frame % 512)] = frame
                 frames += 1
                 resolution = "\(item.width)×\(item.height)"
             } else if !stopped {
                 drops += 1
                 repairCache = nil
-                if lightweight { window.failed(at:now) }
+                clearPredictions()
+                if lightweight { window.failed(at:now,expiredPrediction:expiredPrediction) }
                 if !pending.contains(where: { $0.idr }) {
                     drops += pending.count
                     pending.removeAll(keepingCapacity:true)
                     waitingForKey = true
                 }
             }
-            let retry = !lightweight && !success && !stopped && waitingForKey
+            tail = nil
+            let end = now
+            let recover = prediction && requestedFast && !stopped && end < until &&
+                budget.permitsRepair(at:end) && budget.wait(at:end,queued:false,sendingUntil:0) == 0 &&
+                !pending.contains(where:{ $0.idr }) && window.recoverAfterSend(at:end)
+            if recover {
+                drops += pending.count
+                pending.removeAll(keepingCapacity:true)
+                waitingForKey = true
+                refreshRequested = true
+                clearPredictions()
+                repairCache = nil
+            }
+            let retry = recover || (!lightweight && !success && !stopped && waitingForKey)
+            active = !stopped && !pending.isEmpty
+            let more = active
             lock.unlock()
             if retry { needKey() }
+            if !more { return }
+            // Yield the relay writer to queued repairs even when encodes
+            // overlap the send. LAN still drains its short queue in order.
+            if lightweight {
+                queue.async { [weak self] in self?.drain() }
+                return
+            }
         }
     }
 }

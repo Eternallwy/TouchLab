@@ -12,7 +12,7 @@ xcrun clang -O2 -mmacosx-version-min=15 -c mac/Sources/SwipeBridge.c -o "$out/br
 xcrun swiftc -O -D LOOPBACK_TEST -D VIDEO_TEST -D DEVICE_TEST \
     -swift-version 5 -target arm64-apple-macosx15.0 -module-cache-path "$cache" \
     -import-objc-header mac/Sources/SwipeBridge.h \
-    mac/Shared/*.swift mac/Sources/{Trace,Inputs,Session,Diagnostics,LiveReceiver,LiveMesh,LiveSocket,LiveWire,PointerDriver,PointerStream,VideoShare,VideoSender,VideoWire}.swift \
+    mac/Shared/*.swift mac/Sources/{Trace,Inputs,Session,Diagnostics,ProductLAN,ProductSession,ProductWire,PairingServiceClient,TargetFocus,LiveReceiver,LiveMesh,LiveSocket,LiveWire,PointerDriver,PointerStream,VideoShare,VideoSender,VideoWire}.swift \
     mac/Tests/DeviceProbe.swift "$out/bridge.o" -o "$out/device-probe"
 xcrun swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 -module-cache-path "$cache" \
     mac/Sources/DeskCapture.swift mac/Tests/DeskCaptureTest.swift -o "$out/generate"

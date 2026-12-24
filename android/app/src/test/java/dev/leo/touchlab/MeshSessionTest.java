@@ -1,5 +1,9 @@
 package dev.leo.touchlab;
 
+import java.net.InetAddress;
+import java.net.Inet6Address;
+import java.util.Arrays;
+import java.util.Collections;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -159,24 +163,39 @@ public final class MeshSessionTest implements MeshSession.Listener {
         return process(invitation,expected,response,success,true);
     }
     private String process(String invitation,String expected,String response,boolean success,boolean up) throws Exception {
+        return process(invitation,expected,response,success,up,Diagnostics.NONE);
+    }
+    private enum Diagnostics { NONE, ROUTE, P2P }
+
+    private String process(String invitation,String expected,String response,boolean success,boolean up,Diagnostics diagnostics) throws Exception {
         boolean udp=UDP.equals(invitation);
+        boolean routes=diagnostics!=Diagnostics.NONE, p2p=diagnostics==Diagnostics.P2P;
         Path dir=Files.createTempDirectory("touchlab-mesh-test");
         Path helper=dir.resolve("helper"), stop=dir.resolve("stop");
         String script="#!/bin/sh\nset -eu\n[ \"$#\" = 0 ] && [ \"$HOME\" = \"$TMPDIR\" ] || exit 3\n"
+                +(udp ? "[ \"$TOUCHLAB_ROUTE_STATS\" = 1 ] && [ \"$TOUCHLAB_PROBE_STATS\" = 1 ]"
+                        +" && [ \"$TOUCHLAB_P2P_STATS\" = 1 ] || exit 5\n"
+                      : "[ -z \"${TOUCHLAB_ROUTE_STATS:-}${TOUCHLAB_P2P_STATS:-}\" ] || exit 5\n")
                 +"IFS= read -r command\n"
                 +"[ \"$command\" = '"+expected+"' ] || exit 4\n"
                 +(up ? "echo UP\n" : "")
                 +(up && !udp ? "echo 'STATS 4 11 0'\n" : "")
                 +"echo '"+response+"'\nread -r line\n"
                 +"[ \"$line\" = STOP ] && touch ../stop\n"
+                +(routes ? "echo 'STATS 4 14 0'\necho 'UDPSTATS 14 0 1 1 0 0 0 1 0'\necho 'ROUTE 0 0 4 0 0 0'\n" : "")
+                +(p2p ? "echo 'P2P 2 3 7 5 3 2'\n" : "")
                 +(success ? "echo 'STATS 4 15 0'\n" : "")
-                +(success && udp ? "echo 'UDPSTATS 14 1 0'\n" : "");
+                +(success && udp ? "echo 'UDPSTATS 14 1 0'\n" : "")
+                +(routes ? "echo 'ROUTE 0 0 5 0 0 0'\n" : "")
+                +(p2p ? "echo 'P2P 1 1 8 6 2 1'\n" : "");
         Files.write(helper,script.getBytes(StandardCharsets.US_ASCII));
         assert helper.toFile().setExecutable(true);
         MeshSession mesh=new MeshSession(this);
         try {
             mesh.start(helper.toFile(),dir.toFile(),new MeshSession.Code(invitation));
             if (up) assert "up".equals(events.poll(3,TimeUnit.SECONDS));
+            if (!success && response.contains("\nREADY 33001 33002\n"))
+                assert "ready".equals(events.poll(3,TimeUnit.SECONDS));
             assert (success ? "ready" : "failed").equals(events.poll(3,TimeUnit.SECONDS));
             if (success && response.startsWith("DISCOVERY ")) {
                 String[] bits=response.split("\n")[0].split(" ");
@@ -199,6 +218,11 @@ public final class MeshSessionTest implements MeshSession.Listener {
             if (success) {
                 assert mesh.stats().line().equals("PAD_MESH direct=4 relay=15 other=0"
                         +(udp ? "\nPAD_UDP udp=14 tcp=1 fast=0" : ""));
+                if (routes) {
+                    assert mesh.discovery().equals("PAD_DISCOVERY stun=1 public=1\nPAD_ROUTE 0 0 5 0 0 0"
+                            +(p2p ? "\nPAD_P2P 1 1 8 6 2 1" : ""));
+                    assert mesh.stats().route.equals("TCP 中继");
+                } else assert !mesh.discovery().contains("PAD_ROUTE") && !mesh.discovery().contains("PAD_P2P");
                 assert !mesh.fastVideo();
             }
             return mesh.failure();
@@ -208,6 +232,43 @@ public final class MeshSessionTest implements MeshSession.Listener {
             Files.deleteIfExists(helper);
             Files.deleteIfExists(stop);
             Files.deleteIfExists(dir);
+        }
+    }
+
+    private static void routeStats() {
+        MeshSession.RouteStats first=new MeshSession.RouteStats(null,"ROUTE 0 0 5 0 0 0".split(" "));
+        MeshSession.RouteStats next=new MeshSession.RouteStats(first,"ROUTE 1 2 5 3 4 999999999999".split(" "));
+        assert next.line.equals("PAD_ROUTE 1 2 5 3 4 999999999999");
+        for (String row : new String[]{"ROUTE 1 2 3 4 5", "ROUTE 1 2 3 4 5 6 7", "ROUTE 0  0 0 0 0",
+                "ROUTE 0 0 0 0 0 0 ", "ROUTE -1 0 0 0 0 0", "ROUTE 0 +1 0 0 0 0",
+                "ROUTE 0 0 00 0 0 0", "ROUTE 0 0 0 01 0 0", "ROUTE 0 0 0 0 １ 0",
+                "ROUTE 0 0 0 0 0 1000000000000", "ROUTE 0 0 0 0 0 "+KEY}) {
+            try {
+                new MeshSession.RouteStats(null,row.split(" ",-1));
+                throw new AssertionError("accepted invalid route counters");
+            } catch (IllegalArgumentException expected) {}
+        }
+        for (int i=1;i<=6;i++) {
+            String[] values="ROUTE 1 2 5 3 4 999999999999".split(" ");
+            values[i]="0";
+            try {
+                new MeshSession.RouteStats(next,values);
+                throw new AssertionError("accepted decreasing route counter");
+            } catch (IllegalArgumentException expected) {}
+        }
+    }
+    private static void p2pStats() {
+        MeshSession.P2PStats first=new MeshSession.P2PStats(null,"P2P 3 2 5 4 2 2".split(" "));
+        MeshSession.P2PStats next=new MeshSession.P2PStats(first,"P2P 0 0 999999999999 4 0 0".split(" "));
+        assert next.line.equals("PAD_P2P 0 0 999999999999 4 0 0");
+        for (String row : new String[]{"ROUTE 0 0 5 4 2 1","P2P 0 0 5 4 2","P2P 0 0 5 4 2 1 0",
+                "P2P 0 0 4 4 2 1","P2P 0 0 5 3 2 1","P2P 0 0 5 4 2 3","P2P 0 0 5 4 2 00",
+                "P2P  0 5 4 2 1","P2P 0 -1 5 4 2 1","P2P 0 0 1000000000000 4 2 1",
+                "P2P 0 0 5 4 1.2.3.4 1","P2P "+KEY+" 0 5 4 2 1"}) {
+            try {
+                new MeshSession.P2PStats(first,row.split(" ",-1));
+                throw new AssertionError("accepted invalid P2P statistics");
+            } catch (IllegalArgumentException expected) {}
         }
     }
     private static void udpStats() {
@@ -234,18 +295,39 @@ public final class MeshSessionTest implements MeshSession.Listener {
         }
     }
 
+    private static void localCandidates() throws Exception {
+        InetAddress local=InetAddress.getByAddress(new byte[]{10,0,0,2});
+        InetAddress ula=InetAddress.getByName("fd00::1");
+        InetAddress link=InetAddress.getByName("fe80::1");
+        InetAddress global=InetAddress.getByName("2400::2");
+        InetAddress scoped=Inet6Address.getByAddress(null,global.getAddress(),6);
+        assert MeshSession.sameLink(local,Collections.enumeration(Arrays.asList(local,ula,link)))==null;
+        assert MeshSession.sameLink(link,Collections.enumeration(Arrays.asList(global)))==null;
+        assert ("10.0.0.2,"+global.getHostAddress()).equals(MeshSession.sameLink(local,
+                Collections.enumeration(Arrays.asList(local,link,ula,scoped))));
+    }
+
     public static void main(String[] args) throws Exception {
+        localCandidates();
         format();
         relayFormat();
         selfHostedFormat(SELF_HOSTED);
         selfHostedFormat(UDP);
         udpStats();
+        routeStats();
+        p2pStats();
         String discovery="DISCOVERY 1 1\n", ready="READY 33001 33002";
+        for (Diagnostics mode:new Diagnostics[]{Diagnostics.ROUTE,Diagnostics.P2P})
+            new MeshSessionTest().process(UDP,UDP_COMMAND,discovery+"UDP 1\n"+ready,true,true,mode);
+        String pair="STATS 4 14 0\nUDPSTATS 14 0 1\n", route="ROUTE 0 0 0 0 0 0\n", p2p="P2P 0 0 0 0 0 0";
+        for (String bad:new String[]{p2p,pair+p2p,pair+route+p2p+"\n"+p2p,pair+route+"P2P 0 0 0 0 0 "+KEY})
+            new MeshSessionTest().process(UDP,UDP_COMMAND,discovery+"UDP 1\n"+ready+"\n"+bad,false);
         for (String value:new String[]{"1","0"})
             new MeshSessionTest().process(UDP,UDP_COMMAND,discovery+"UDP "+value+"\n"+ready,true);
         for (String bad:new String[]{"UDP 1\n",discovery,discovery+"UDP 1\nUDP 0\n",
                 discovery+"UDP 01\n",discovery+"UDP 2\n",discovery+"UDP 1 extra\n",
-                discovery+"UDP 1\nUDPSTATS 0 0 1\n",discovery+"STATS 0 0 0\nUDP 1\n"})
+                discovery+"UDP 1\nUDPSTATS 0 0 1\n",discovery+"STATS 0 0 0\nUDP 1\n",
+                discovery+"UDP 1\nROUTE 0 0 0 0 0 0\n"})
             new MeshSessionTest().process(UDP,UDP_COMMAND,bad+ready,false);
         new MeshSessionTest().process(AUTO,AUTO_COMMAND,discovery+"UDP 1\n"+ready,false);
         new MeshSessionTest().process(SELF_HOSTED.replace("|443|","|8443|"),

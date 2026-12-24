@@ -1,0 +1,117 @@
+import Foundation
+
+// No AX permissions, UI, input posting, screen snapshots or field contents.
+private final class StubEditor: TargetEditor, TargetBackend, @unchecked Sendable {
+    let rect = CGRect(x:-1160,y:-90,width:320,height:40)
+    let multiline = true
+    private let lock = NSLock()
+    private var active = true
+    private var operations = [TargetFocus.Edit]()
+
+    var saved: [TargetFocus.Edit] { lock.withLock { operations } }
+    func disable() { lock.withLock { active = false } }
+    func activate(_ bounds: CGRect, permit: () -> Bool) -> Bool { permit() }
+    func editor(at point: CGPoint, in bounds: CGRect) -> TargetEditor? {
+        rect.contains(point) && valid() ? self : nil
+    }
+    func valid() -> Bool { lock.withLock { active } }
+    func apply(_ op: TargetFocus.Edit, permit: () -> Bool) -> Bool {
+        guard permit(), valid() else { return false }
+        lock.withLock { operations.append(op) }
+        return true
+    }
+}
+
+@main
+struct TargetFocusTest {
+    @MainActor
+    static func wait(_ ready: () -> Bool) async {
+        let deadline = DispatchTime.now() + 3
+        while !ready() {
+            precondition(DispatchTime.now() < deadline,"focus worker timed out")
+            try? await Task.sleep(nanoseconds:2_000_000)
+        }
+    }
+
+    @MainActor
+    static func main() async {
+        let box = CGRect(x:-1600,y:-180,width:1600,height:1000)
+        let click = CGPoint(x:-1000,y:-70)
+        let backend = StubEditor()
+        let host = TargetFocus(backend:backend)
+        var valid = true
+        var grant: TargetFocus.Grant?
+        var activations = 0, revokes = 0
+        host.allowed = { valid && $0 == 1 }
+        host.onActivation = { epoch,success in
+            precondition(success && epoch == 1)
+            activations += 1
+        }
+        host.onGrant = { grant = $0 }
+        host.onRevoke = { _,_,_ in grant = nil; revokes += 1 }
+        host.select(epoch:1,bounds:box,activate:true)
+        await wait { activations == 1 }
+        precondition(grant == nil)
+        host.tap(epoch:2,tapID:1,point:click)
+        host.tap(epoch:1,tapID:2,point:.zero)
+        precondition(revokes == 1 && grant == nil)
+        host.tap(epoch:1,tapID:3,point:click)
+        host.tap(epoch:1,tapID:4,point:click)
+        await wait { grant != nil }
+        let g = grant!
+        precondition(g.epoch == 1 && g.tapID == 4 && g.multiline && revokes == 2)
+        precondition(g.rect == CGRect(x:0.275,y:0.09,width:0.2,height:0.04))
+        precondition(TargetFocus.normalized(box.offsetBy(dx:1610,dy:0),in:box) == nil)
+        precondition(TargetFocus.normalized(box.offsetBy(dx:-800,dy:-500),in:box)
+                     == CGRect(x:0,y:0,width:0.5,height:0.5))
+
+        var ok = 0, refused = 0
+        func submit(_ seq: UInt32, _ op: TargetFocus.Edit, _ epoch: UInt32 = 1, id: UInt32? = nil) {
+            host.edit(epoch:epoch,focusID:id ?? g.focusID,seq:seq,op:op) {
+                if $0 { ok += 1 } else { refused += 1 }
+            }
+        }
+        let value = TargetFocus.Edit.insert("北京👩‍💻e\u{301}")
+        submit(1,value,99)
+        submit(1,value,id:g.focusID+1)
+        submit(1,value)
+        submit(1,value)
+        submit(2,.backspace)
+        submit(3,.newline)
+        await wait { ok == 4 }
+        submit(1,value)
+        precondition(ok == 5 && refused == 2 && backend.saved == [value,.backspace,.newline])
+        submit(5,value)
+        precondition(refused == 3 && revokes == 3 && grant == nil)
+        print("PASS   仅新点按获准、负坐标映射、中文与组合字符、重复提交、错代和乱序阻断")
+
+        host.tap(epoch:1,tapID:5,point:click)
+        await wait { grant != nil }
+        submit(1,value,id:grant!.focusID)
+        host.select(epoch:2,bounds:box,activate:false)
+        await wait { refused == 4 }
+        host.select(epoch:1,bounds:box,activate:false)
+        host.tap(epoch:1,tapID:6,point:click)
+        await wait { grant != nil }
+        valid = false
+        submit(1,value,id:grant!.focusID)
+        precondition(refused == 5 && grant == nil)
+        valid = true
+        host.tap(epoch:1,tapID:7,point:click)
+        await wait { grant != nil }
+        backend.disable()
+        await wait { grant == nil }
+        host.tap(epoch:1,tapID:8,point:click)
+        await wait { revokes == 7 }
+        precondition(grant == nil && backend.saved.count == 3)
+        host.reset()
+        print("PASS   换屏撤销在途编辑、控制到期、控件失焦、拒绝无法验证的输入框")
+
+        precondition(!TargetFocus.Edit.newline.valid(multiline:false))
+        for item in ["", "\n", "\r", "\t", "\0", "\u{2028}", String(repeating:"a",count:4097)] {
+            precondition(!TargetFocus.Edit.insert(item).valid(multiline:false))
+        }
+        precondition(TargetFocus.Edit.insert(String(repeating:"🙂",count:1024)).valid(multiline:false))
+        print("PASS   禁止单行提交和控制字符、4096 字节边界")
+    }
+}

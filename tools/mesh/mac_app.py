@@ -16,11 +16,14 @@ def arguments(bundle, env, output):
     for name in SETTINGS:
         if name in env:
             command.extend(['--env', name+'='+env[name]])
+    pace = env.get("TOUCHLAB_RELAY_VIDEO_BPS", "")
+    if re.fullmatch(r"[1-9][0-9]{6,7}", pace) and int(pace) <= 30_000_000:
+        command.extend(['--env', 'TOUCHLAB_RELAY_VIDEO_BPS='+pace])
     command.extend(['--env','TOUCHLAB_TRIAL_PARENT='+str(os.getpid()),str(bundle)])
     return command
 
 
-async def launch(executable, env):
+async def launch(executable, env, *, register_by=None):
     bundle=Path.home()/'Applications/TouchLab.app'
     if Path(executable)!=bundle/'Contents/MacOS/TouchLab':
         raise RuntimeError('启动目标不是已安装的触界')
@@ -42,8 +45,12 @@ async def launch(executable, env):
                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             deadline=asyncio.get_running_loop().time()+15
             ready=False
+            registered=False
             partial=b''
             while True:
+                if not registered and register_by is not None and asyncio.get_running_loop().time() >= register_by:
+                    print('TL_PHASE enrollment-expired',flush=True)
+                    return 1
                 # The file lives in the 0700 trial directory and is removed
                 # when the session ends. Expose only our fixed status format.
                 line=reader.readline()
@@ -52,6 +59,7 @@ async def launch(executable, env):
                     if partial.endswith(b'\n'):
                         if re.fullmatch(rb'TL_PHASE [a-zA-Z0-9 _-]{1,96}\n',partial):
                             if partial.startswith(b'TL_PHASE app-ready '): ready=True
+                            if partial==b'TL_PHASE registered\n': registered=True
                             sys.stdout.buffer.write(partial)
                             sys.stdout.buffer.flush()
                         partial=b''

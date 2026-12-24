@@ -24,6 +24,10 @@ final class LivePanel {
     private String status = "先在 Mac 打开「平板联调」，点「开始配对」。";
     private LiveClient client;
     private MeshSession mesh;
+    private RoomClaim claim;
+    private boolean product;
+    private LiveWire.Invite invite;
+    volatile RemoteDesktop desktop;
     private int generation;
     private String summary = "", previous = "", details = "", disconnect = "";
     private String lastAttempt = "", priorAttempt = "";
@@ -47,10 +51,15 @@ final class LivePanel {
 
     LivePanel(MainActivity host) { this.host = host; }
 
+    // isHeld() describes our lock. It cannot verify radio power management.
+    private boolean wifiHeld() {
+        return sessionWifi!=null && sessionWifi.isHeld();
+    }
+
     // From an explicit foreground connection request through close(), including
     // approval and route selection. No CPU lock or Wi-Fi setting changes.
     private void acquireWifi() {
-        if (sessionWifi!=null) return;
+        if (wifiHeld()) return;
         wifiResult = "不可用";
         if (Build.VERSION.SDK_INT < 29) return;
         try {
@@ -82,8 +91,9 @@ final class LivePanel {
         if (client == null || motion == null)
             return mesh==null ? "无实时连接" : "私网连接中\n"+mesh.pairingStats()+meshReport();
         return "持续时间 "+(SystemClock.uptimeMillis()-connectedAt)+" 毫秒，低延迟 Wi-Fi "+wifiResult+"。\n"
+                +"PAD_WIFI held="+(wifiHeld() ? 1 : 0)+"\n"
                 +client.connectionReport()+motion.report()+(video==null ? "" : video.linkStats())
-                +pointerReport()+meshReport();
+                +pointerReport()+(desktop == null ? "" : desktop.stats())+meshReport();
     }
     MeshSession mesh() { return mesh; }
     String route() { return mesh==null ? "" : mesh.stats().route; }
@@ -98,11 +108,11 @@ final class LivePanel {
         if (finished+cancelled+aborted==0) return "";
         return "直接触控回执 · Mac 完成 "+finished+" 次，取消 "+cancelled+" 次，中止 "+aborted+" 次。\n";
     }
-    boolean active() { return client!=null || mesh!=null; }
+    boolean active() { return client!=null || mesh!=null || claim!=null; }
     boolean inputPaused() { return client!=null && !client.recovering() && client.inputPaused(); }
     boolean recovering() { return confirming || (client!=null && (client.recovering() || client.inputPaused())); }
     boolean acceptsDown(long down) {
-        return !confirming && client!=null && client.acceptsDown(SystemClock.uptimeMillis()-down);
+        return (!product || desktop!=null && desktop.touchAllowed()) && !confirming && client!=null && client.acceptsDown(SystemClock.uptimeMillis()-down);
     }
 
     void blockedInput() {
@@ -252,6 +262,7 @@ final class LivePanel {
 
     private void status(String message) {
         status = message;
+        if (product) host.productStatus(message);
         if (notice != null) notice.setText(message);
     }
 
@@ -292,6 +303,24 @@ final class LivePanel {
         connect(++generation,"TL1|"+target[0]+"|"+target[1]+"|"+secret,0,false);
     }
 
+    void joinProduct(String pairing) {
+        if (active() || !host.liveReady()) return;
+        product = true;
+        key = address = null;
+        request = notice = scan = null;
+        if (pairing.startsWith("TL5|")) {
+            claim = new RoomClaim(pairing);
+            int attempt = ++generation;
+            claim.start((code,reason) -> host.runOnUiThread(() -> {
+                if (attempt != generation || claim == null) return;
+                if (code == null) { host.endLive(reason); return; }
+                claim = null;
+                joinMesh(code);
+            }));
+        } else if (MeshSession.isMeshCode(pairing)) joinMesh(new MeshSession.Code(pairing));
+        else connect(++generation,pairing,0,false);
+    }
+
     private void joinMesh(MeshSession.Code code) {
         host.hideKeyboard();
         wipe();
@@ -311,6 +340,10 @@ final class LivePanel {
                     if (attempt==generation) connect(attempt,localInvite,videoPort,relay443);
                 });
             }
+            @Override public void session(byte[] ciphertext) {
+                RemoteDesktop current = desktop;
+                if (current != null && current.attempt == attempt) current.receive(ciphertext);
+            }
             @Override public void failed(String reason) {
                 host.runOnUiThread(()->{
                     if (attempt==generation) host.endLive(reason);
@@ -318,10 +351,11 @@ final class LivePanel {
             }
         });
         try {
+            if (product) mesh.enableProduct();
             acquireWifi();
             mesh.start(new java.io.File(host.getApplicationInfo().nativeLibraryDir,"libtouchmesh.so"),
                     host.getCacheDir(),code);
-        } catch (RuntimeException failure) { close("无法启动私网，请检查应用安装状态。"); }
+        } catch (RuntimeException failure) { host.endLive("无法启动私网，请检查应用安装状态。"); }
     }
 
     private void connect(int attempt,String pairing,int videoPort,boolean relay443) {
@@ -338,11 +372,15 @@ final class LivePanel {
                     else if (state == LiveClient.CONNECTED) acknowledged(info,rtt,actual,progress);
                 });
             },videoPort,relay443,transport==null ? ()->false : transport::fastVideo);
+            if (product) {
+                client.enableProduct();
+                invite = new LiveWire.Invite(pairing);
+            }
             if (transport==null) acquireWifi();
             client.connect(pairing);
-        } catch (RuntimeException failure) {
+        } catch (RuntimeException | java.io.IOException failure) {
             if (transport!=null) transport.close();
-            close("无法连接。请核对配对信息和网络后重试。");
+            host.endLive("无法连接。请核对配对信息和网络后重试。");
         }
     }
 
@@ -401,6 +439,8 @@ final class LivePanel {
         if (!pointer) receipt = progress;
         rttMs = rtt;
         if (first) {
+            // Route setup can take a minute. Recheck once on foreground approval.
+            acquireWifi();
             connectedAt = SystemClock.uptimeMillis();
             motion = new LiveMotion(client::motion);
             lastAck = "等待第一次滑动";
@@ -435,6 +475,15 @@ final class LivePanel {
 
     LiveVideo fullScreen(TouchSurface touch) {
         video = new LiveVideo(host,client,touch);
+        if (product) {
+            try {
+                desktop = new RemoteDesktop(host,this,touch,video,client,invite,mesh,generation);
+                video.attach(desktop);
+                desktop.start();
+            } catch (java.security.GeneralSecurityException invalid) {
+                video.post(() -> host.endLive("无法启动安全会话。"));
+            }
+        }
         return video;
     }
 
@@ -443,6 +492,11 @@ final class LivePanel {
         releaseWifi();
         if (!active()) return;
         generation++;
+        if (claim != null) { claim.cancel(); claim = null; }
+        String finalSession = desktop == null ? "" : desktop.stats();
+        if (desktop != null) { desktop.close(); desktop = null; }
+        product = false;
+        invite = null;
         LiveClient ending = client;
         client = null;
         confirming = false;
@@ -469,7 +523,7 @@ final class LivePanel {
                 summary+="组网方式 · "+mesh.policy()+"\n私网线路 · "+stats.route+"，接收字节 · 直连 "+stats.direct+"，中继 "+stats.relay
                         +"，其他 "+stats.other+"。\n"+(stats.detailed ? stats.line()+"\n" : "");
             }
-            details = motion.report();
+            details = motion.report()+finalSession;
             motion = null;
         }
         if (video != null) {

@@ -87,6 +87,17 @@ def child(mode):
 
 
 class LocalOnly(unittest.IsolatedAsyncioTestCase):
+    def test_interactive_enrollment_covers_late_scan(self):
+        host, pad = lab.enrollment_ttls(True)
+        # Slow CLI, UDP listener, Launch Services, last-second click, host UP.
+        registered = 8 + 4 + 15 + 300 + 18
+        self.assertGreater(host, registered)
+        # The tablet key is created after the host key, before UDP starts.
+        self.assertGreater(pad, 4 + 15 + 300 + 18 + 120 + 18)
+        self.assertLessEqual(pad, 480)
+        self.assertEqual(lab.enrollment_ttls(False), (300, 300))
+        self.assertGreater(pad - 241, 120 + 18)
+
     async def test_control_trace_counts_only(self):
         # The two in-memory streams model a completed control upgrade. Close
         # the remote end first and verify the trace does not include payloads.
@@ -157,23 +168,30 @@ class LocalOnly(unittest.IsolatedAsyncioTestCase):
     async def test_auto_map(self):
         loop=asyncio.get_running_loop()
         loop.slow_callback_duration=3
-        with patch.object(loop,'getaddrinfo',return_value=[
-                (0,0,0,'',('127.0.0.1',3478)),(0,0,0,'',('162.159.207.0',3478))]):
-            self.assertEqual(await lab.discover_stun(),'162.159.207.0')
+        records=[(0,0,0,'',(ip,3478)) for ip in (
+            '127.0.0.1','162.159.207.0','162.159.207.0','162.159.207.1','162.159.207.2')]
+        with patch.object(loop,'getaddrinfo',return_value=records):
+            self.assertEqual(await lab.discover_stun(),('162.159.207.0',))
+            pair=await lab.discover_stun(backup=True)
+            self.assertEqual(pair,('162.159.207.0','162.159.207.1'))
         with patch.object(loop,'getaddrinfo',side_effect=socket.gaierror()):
-            self.assertIsNone(await lab.discover_stun())
+            self.assertEqual(await lab.discover_stun(),())
         for ip in ('127.0.0.1','10.0.0.5','::1','162.159.2.3:3478','141.101.128.1'):
             self.assertFalse(lab.allowed_stun(ip))
         with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
             home=Path(tmp)
-            for addr in (None,'162.159.207.0'):
-                lab.settings(home,('192.0.2.2',443),endpoint=True,hostname='trial.x.pinggy-free.link',stun_ipv4=addr)
+            for addresses in ((),pair[:1],pair):
+                hostname='ip' if addresses==pair else 'trial.x.pinggy-free.link'
+                lab.settings(home,('1.2.3.4',443),endpoint=True,hostname=hostname,stun_ipv4=addresses)
                 nodes=json.loads((home/'derp.yaml').read_text().split('999: ',1)[1])['nodes']
                 self.assertEqual(nodes[0]['stunport'],-1)
-                self.assertEqual(len(nodes),1+int(bool(addr)))
-                if addr:
-                    self.assertEqual(nodes[1],dict(name='999stun',regionid=999,hostname='stun.cloudflare.com',
-                                     ipv4=addr,ipv6='none',stunport=3478,stunonly=True))
+                self.assertEqual(len(nodes),1+len(addresses))
+                for index,addr in enumerate(addresses):
+                    self.assertEqual(nodes[index+1],dict(name=('999stun','999stun2')[index],regionid=999,
+                                     hostname='stun.cloudflare.com',ipv4=addr,ipv6='none',stunport=3478,stunonly=True))
+            for addresses in ((pair[0],pair[0]),pair+('162.159.207.2',),(pair[0],'127.0.0.1')):
+                with self.assertRaises(RuntimeError):
+                    lab.settings(home,('1.2.3.4',443),endpoint=True,hostname='ip',stun_ipv4=addresses)
 
     def test_self_hosted_ip_map(self):
         with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:

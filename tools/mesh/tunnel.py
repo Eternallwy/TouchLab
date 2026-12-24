@@ -112,17 +112,8 @@ def relay_keys(host, pad, fingerprint):
                     for k in (host,pad))+b'\n'
 
 
-async def own_relay(target, port, local, lifetime, udp=False):
-    entry=relay_address(target,port)
-    backend=49152+secrets.randbelow(16384)
-    if backend==port:
-        backend=49152 if backend!=49152 else 49153
-    code=(ROOT/'tools/mesh/relay_listener.py').read_text()
-    # The only SSH forward listens on the server's loopback address. No
-    # server configuration or files are changed. No personal SSH agent is forwarded.
-    command=f'exec /usr/bin/python3 -I -B -u -c {shlex.quote(code)} {port} {backend} {lifetime}'
-    if udp:
-        command+=' udp'
+def ssh_options(target):
+    relay_address(target, 443)
     # Copy only local key *paths* from the target's existing SSH profile.
     # Ignore any unrelated port forwards, agents, commands and multiplexers.
     profile=subprocess.check_output(['/usr/bin/ssh','-G',target],text=True,stderr=subprocess.DEVNULL,timeout=5)
@@ -132,19 +123,73 @@ async def own_relay(target, port, local, lifetime, udp=False):
             path=Path(line.split(' ',1)[1]).expanduser()
             if path.is_absolute() and path.is_file():
                 identities.extend(['-i',str(path)])
-    args=['-F','/dev/null',*identities,'-T','-oBatchMode=yes','-oStrictHostKeyChecking=yes',
+    return ['-F','/dev/null',*identities,'-T','-oBatchMode=yes','-oStrictHostKeyChecking=yes',
           '-oUpdateHostKeys=no','-oConnectTimeout=8','-oForwardAgent=no',
-          '-oServerAliveInterval=10','-oServerAliveCountMax=3','-oExitOnForwardFailure=yes',
-          '-R',f'127.0.0.1:{backend}:127.0.0.1:{local}',target,command]
+          '-oServerAliveInterval=10','-oServerAliveCountMax=3','-oExitOnForwardFailure=yes']
+
+
+# Only the fixed local socket is reachable. Data-plane handling is in an
+# unprivileged service. Closing SSH also closes its one-session lease.
+BRIDGE = """import os,select,socket,sys
+with socket.socket(socket.AF_UNIX) as control:
+    control.connect('/run/touchlab-relay.sock')
+    control.sendall((' '.join(sys.argv[1:])+'\\n').encode('ascii'))
+    while True:
+        for src in select.select([0,control],[],[])[0]:
+            data=os.read(0,256) if src==0 else control.recv(4096)
+            if not data:
+                sys.exit(0)
+            if src==0:
+                control.sendall(data)
+            else:
+                sys.stdout.buffer.write(data)
+"""
+
+
+def relay_command(port, backend, lifetime, udp, required):
+    if required and (port != 443 or not udp or lifetime not in (115, 900)):
+        raise RuntimeError('专用中继仅支持 UDP/TLS 443 会话')
+    connect=f'exec /usr/bin/python3 -I -B -u -c {shlex.quote(BRIDGE)} {backend} {lifetime}'
+    if required:
+        return connect
+    code=(ROOT/'tools/mesh/relay_listener.py').read_text()
+    fallback=f'exec /usr/bin/python3 -I -B -u -c {shlex.quote(code)} {port} {backend} {lifetime}'
+    if udp:
+        fallback+=' udp'
+    if udp and port == 443 and lifetime in (115, 900):
+        return f'if test -S /run/touchlab-relay.sock; then {connect}; else {fallback}; fi'
+    return fallback
+
+
+async def own_relay(target, port, local, lifetime, udp=False):
+    entry=relay_address(target,port)
+    backend=49152+secrets.randbelow(16384)
+    if backend==port:
+        backend=49152 if backend!=49152 else 49153
+    required=os.environ.get('TOUCHLAB_RELAY_SERVICE')=='1'
+    command=relay_command(port, backend, lifetime, udp, required)
+    args=[*ssh_options(target),'-R',f'127.0.0.1:{backend}:127.0.0.1:{local}',target,command]
     ssh=await asyncio.create_subprocess_exec('/usr/bin/ssh',*args,start_new_session=True,
             stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
     try:
-        if await asyncio.wait_for(ssh.stdout.readline(),14)!=b'TLS_LISTENER_READY\n':
+        status=await asyncio.wait_for(ssh.stdout.readline(),14)
+        if status==b'TLS_SERVICE_READY\n':
+            print('TL_PHASE relay-service',flush=True)
+        elif required or status!=b'TLS_LISTENER_READY\n':
             raise RuntimeError('自管入口未就绪，请核对 SSH 身份和端口占用。')
         return ssh,entry,'ip'
     except BaseException:
         await stop(ssh)
         raise
+
+
+def relay_video_budget(target, port, profile=ROOT/'.build/mesh/relay-video-bps'):
+    if port != 443 or not target or profile.is_symlink() or not profile.is_file():
+        return None
+    fields = profile.read_text().strip().split()
+    if len(fields) != 2 or fields[0] != target or not re.fullmatch('[1-9][0-9]{6,7}', fields[1]):
+        return None
+    return int(fields[1]) if int(fields[1]) <= 30_000_000 else None
 
 
 async def main(args):
@@ -221,6 +266,8 @@ async def main(args):
                 while line:=await ssh.stdout.readline():
                     if re.fullmatch(rb'UDP_FLOW(?: [0-9]{1,12}){7}\n',line):
                         print('TL_PHASE udp-flow'+line[8:-1].decode('ascii'),flush=True)
+                    elif re.fullmatch(rb'UDP_EDGE(?: [0-9]{1,12}){12}\n',line):
+                        print('TL_PHASE udp-edge'+line[8:-1].decode('ascii'),flush=True)
                 return
             while await ssh.stdout.read(2048):pass
         monitor=asyncio.create_task(drain())
@@ -235,6 +282,7 @@ async def main(args):
                                          advertise=entry,proxy_port=proxy_port,origin=direct,hostname=name,
                                          test_rate=125000 if args.constrained else None,
                                          pad_preflight=args.pad_preflight or args.pad_check,
+                                         relay_bps=relay_video_budget(args.server,args.server_port) if args.udp else None,
                                          enable_udp=enable_udp if args.udp else None))
             finished,_=await asyncio.wait([work,monitor],timeout=900 if args.app else 110,
                                            return_when=asyncio.FIRST_COMPLETED)

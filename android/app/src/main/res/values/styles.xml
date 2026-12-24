@@ -2,11 +2,11 @@
 <resources>
     <style name="TouchLab" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>
-        <item name="android:windowBackground">#F3F6FA</item>
-        <item name="android:colorAccent">#046F65</item>
-        <item name="android:windowLightStatusBar">true</item>
-        <item name="android:statusBarColor">#F3F6FA</item>
-        <item name="android:navigationBarColor">#F3F6FA</item>
-        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowBackground">#0E1013</item>
+        <item name="android:colorAccent">#2EC4B6</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">#0E1013</item>
+        <item name="android:navigationBarColor">#0E1013</item>
+        <item name="android:windowLightNavigationBar">false</item>
     </style>
 </resources>

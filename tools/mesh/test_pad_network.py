@@ -1,4 +1,5 @@
 """Random probe tests with in-memory channels and a simulated clock. No adb or network."""
+import base64
 from contextlib import redirect_stdout
 from io import BytesIO, StringIO
 from types import SimpleNamespace
@@ -90,6 +91,33 @@ class PadNetwork(unittest.TestCase):
                 self.assertEqual(response[:68], request)
         self.assertFalse(set(self.control.requests).intersection(self.video.requests))
         self.assertNotEqual(self.video.responses[0][68:], bytes(1120))
+
+    def test_ordered_both_directions_with_interleaved_stats(self):
+        mac, pad = SimpleNamespace(stdout=Pipe()), SimpleNamespace(stdout=Pipe())
+        sent = []
+
+        def send(sender, line):
+            marker = base64.b64decode(line.removeprefix('SESSION '), validate=True)
+            sent.append((sender, len(marker)))
+            target = mac if sender is pad else pad
+            target.stdout.queue.extend(b'STATS 1 2 0\nUDPSTATS 1 1 1\n')
+            target.stdout.queue.extend((line+'\n').encode())
+
+        with patch.object(probe, 'write_line', send), \
+                patch.object(probe.select, 'select', self.select), redirect_stdout(self.log):
+            probe.check_session(mac, pad)
+        self.assertEqual(sent, [(pad, 64), (mac, 96)])
+        self.assertEqual(self.log.getvalue(), 'ORDERED pad_to_mac=1 mac_to_pad=1\n')
+
+    def test_ordered_rejects_partial_or_unexpected_without_logging(self):
+        for value in (b'SESSION private', b'SESSION private\n', b'x'*257, b'ERROR private\n'):
+            with self.subTest(size=len(value)):
+                node = SimpleNamespace(stdout=Pipe())
+                node.stdout.queue.extend(value)
+                with patch.object(probe.select, 'select', self.select), \
+                        self.assertRaises(SystemExit) as caught:
+                    probe.expect_session(node, b'SESSION expected\n', probe.time.monotonic()+5)
+                self.assertNotIn('private', str(caught.exception))
 
     def test_probe_gaps(self):
         for suffix in (b'', b' 623 93 4 0 551 745'):

@@ -91,8 +91,27 @@ func (p *Port) SetReadDeadline(t time.Time) error { return p.conn.SetReadDeadlin
 // are bound. Peer discovery and even a successful path ping can finish on
 // one side several seconds before the other is able to receive datagrams.
 func (n *Node) Synchronize(ctx context.Context, role Role, peer Identity) error {
+	conn, err := n.synchronize(ctx, role, peer, false)
+	if err == nil {
+		conn.Close()
+	}
+	return err
+}
+
+// OpenSession retains the verified TCP socket instead of creating an extra
+// remotely accessible listener. Its lifetime is independent of the setup
+// timeout. Callers must close it on cancellation or on any framing error.
+func (n *Node) OpenSession(ctx context.Context, role Role, peer Identity) (*Session, error) {
+	conn, err := n.synchronize(ctx, role, peer, true)
+	if err != nil {
+		return nil, err
+	}
+	return &Session{conn: conn}, nil
+}
+
+func (n *Node) synchronize(ctx context.Context, role Role, peer Identity, session bool) (net.Conn, error) {
 	if !n.hasPeer(ctx, peer) {
-		return errors.New("unconfirmed sync peer")
+		return nil, errors.New("unconfirmed sync peer")
 	}
 	var conn net.Conn
 	var err error
@@ -100,14 +119,14 @@ func (n *Node) Synchronize(ctx context.Context, role Role, peer Identity) error 
 	case Host:
 		listener, err := n.server.Listen("tcp4", netip.AddrPortFrom(n.self.IP, uint16(Control)).String())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		defer listener.Close()
 		stop := context.AfterFunc(ctx, func() { listener.Close() })
 		defer stop()
 		conn, err = listener.Accept()
 		if err != nil {
-			return err
+			return nil, err
 		}
 	case Tablet:
 		for ctx.Err() == nil {
@@ -120,29 +139,43 @@ func (n *Node) Synchronize(ctx context.Context, role Role, peer Identity) error 
 			time.Sleep(100 * time.Millisecond)
 		}
 		if conn == nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 	default:
-		return errors.New("unknown role")
+		return nil, errors.New("unknown role")
 	}
-	defer conn.Close()
 	remote, err := netip.ParseAddrPort(conn.RemoteAddr().String())
 	if err != nil || remote.Addr().Unmap() != peer.IP {
-		return errors.New("unexpected sync peer")
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		conn.SetDeadline(deadline)
+		conn.Close()
+		return nil, errors.New("unexpected sync peer")
 	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	defer stop()
-	if _, err = conn.Write([]byte{byte(role)}); err != nil {
+	err = syncRoles(conn, role, session)
+	if !stop() || ctx.Err() != nil || err != nil {
+		conn.Close()
+		if err == nil {
+			err = ctx.Err()
+		}
+		return nil, err
+	}
+	return conn, nil
+}
+
+func syncRoles(conn net.Conn, role Role, session bool) error {
+	// Version the role byte so that a mixed pair fails on both ends before
+	// READY. Never fall back to legacy control after a session request.
+	var mode byte
+	if session {
+		mode = 0x80
+	}
+	if _, err := conn.Write([]byte{mode | byte(role)}); err != nil {
 		return err
 	}
 	var b [1]byte
-	if _, err = io.ReadFull(conn, b[:]); err != nil {
+	if _, err := io.ReadFull(conn, b[:]); err != nil {
 		return err
 	}
-	if b[0] != byte(Host+Tablet-role) {
+	if b[0] != mode|byte(Host+Tablet-role) {
 		return errors.New("sync role mismatch")
 	}
 	return nil

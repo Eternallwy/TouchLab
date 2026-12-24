@@ -261,6 +261,29 @@ func TestTL4AutoTopology(t *testing.T) {
 	check(e, true, &relay)
 	check(e, true, &relay, &stun)
 	check(e, true, &stun, &relay)
+	spare := stun
+	spare.Name, spare.IPv4 = "999stun2", "162.159.207.1"
+	check(e, false, &relay, &stun, &spare)
+	udp := e
+	udp.ServerName = "udp"
+	check(udp, true, &relay, &stun, &spare)
+	check(udp, true, &spare, &relay, &stun)
+	check(udp, false, &relay, &spare)
+	check(udp, false, &relay, &stun, &spare, &spare)
+	for _, change := range []func(*tailcfg.DERPNode){
+		func(n *tailcfg.DERPNode) { n.IPv4 = stun.IPv4 },
+		func(n *tailcfg.DERPNode) { n.IPv4 = "1.2.3.4" },
+		func(n *tailcfg.DERPNode) { n.HostName = "other.pinggy.io" },
+		func(n *tailcfg.DERPNode) { n.Name = stun.Name },
+		func(n *tailcfg.DERPNode) { n.DERPPort = 8443 },
+		func(n *tailcfg.DERPNode) { n.STUNPort = 443 },
+		func(n *tailcfg.DERPNode) { n.STUNOnly = false },
+	} {
+		n := spare
+		change(&n)
+		check(udp, false, &relay, &stun, &n)
+		check(udp, false, &n, &relay, &stun)
+	}
 	for _, change := range []func(*tailcfg.DERPNode){
 		func(n *tailcfg.DERPNode) { n.HostName = "ip" },
 		func(n *tailcfg.DERPNode) { n.HostName = "trial.pinggy.io" },

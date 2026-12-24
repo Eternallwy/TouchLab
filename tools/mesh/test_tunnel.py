@@ -1,9 +1,12 @@
 """No public connections. Verify that the host-only route is single-purpose."""
 import asyncio
+from pathlib import Path
+import sys
+import tempfile
 import unittest
 from contextlib import asynccontextmanager
 
-from tunnel import LOOP, local_origin, relay_address, relay_keys
+from tunnel import BRIDGE, LOOP, local_origin, relay_address, relay_command, relay_keys, relay_video_budget
 
 
 @asynccontextmanager
@@ -13,6 +16,53 @@ async def listener(handler):
 
 
 class HostRoute(unittest.IsolatedAsyncioTestCase):
+    def test_video_budget_scoped_to_server(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = 'ops@1.2.3.4'
+            profile = Path(tmp)/'rate'
+            self.assertIsNone(relay_video_budget(target, 443, profile))
+            profile.write_text(target+' 2800000\n')
+            self.assertEqual(relay_video_budget(target, 443, profile), 2800000)
+            self.assertIsNone(relay_video_budget(target, 8443, profile))
+            self.assertIsNone(relay_video_budget('ops@4.3.2.1', 443, profile))
+            for value in ['0','2800000 extra','+2800000','30000001','800000','280000０']:
+                profile.write_text(target+' '+value)
+                self.assertIsNone(relay_video_budget(target, 443, profile))
+
+    def test_service_only_mode_cannot_silently_fall_back(self):
+        for port, duration, udp in [(443, 900, False), (8443, 900, True), (443, 901, True)]:
+            with self.assertRaises(RuntimeError):
+                relay_command(port, 51234, duration, udp, True)
+        for limit in (900, 115):
+            command = relay_command(443, 51234, limit, True, True)
+            self.assertIn('/run/touchlab-relay.sock', command)
+            self.assertNotIn('class Relay', command)
+            self.assertTrue(command.endswith(f'51234 {limit}'))
+
+    async def test_ssh_bridge_closes_the_service_lease(self):
+        with tempfile.TemporaryDirectory(dir='/tmp') as folder:
+            target = str(Path(folder)/'relay.sock')
+            closed = asyncio.Event()
+            async def serve(reader, writer):
+                try:
+                    writer.write(await reader.readline())
+                    await writer.drain()
+                    if not await reader.read(1):
+                        closed.set()
+                finally:
+                    writer.close()
+            program = BRIDGE.replace('/run/touchlab-relay.sock', target)
+            async with await asyncio.start_unix_server(serve, path=target):
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable, '-I', '-B', '-u', '-c', program, '51234', '115',
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+                try:
+                    self.assertEqual(await asyncio.wait_for(proc.stdout.readline(), 3), b'51234 115\n')
+                finally:
+                    proc.stdin.close()
+                    self.assertEqual(await asyncio.wait_for(proc.wait(), 3), 0)
+                await asyncio.wait_for(closed.wait(), 2)
+
     def test_session_scoped_relay_keys(self):
         host, pad, pin = 'a'*32, 'b'*32, '0'*64
         record = relay_keys(host, pad, pin)

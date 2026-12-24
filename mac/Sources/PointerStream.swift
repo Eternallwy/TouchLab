@@ -23,6 +23,8 @@ extension PointerPayload {
 final class PointerStream {
     typealias Sink = (PointerStep,Bool) throws -> Void
     private let send: Sink
+    // Trigger a focus probe only for an accepted live click, never its retries.
+    var onTap: ((UInt32,UInt32,CGPoint) -> Void)?
     private struct Active {
         let id: UInt32, live: Bool, bounds: CGRect, began: TimeInterval
         var last: PointerPayload
@@ -89,6 +91,7 @@ final class PointerStream {
                 guard p.kind == .pointerEnd else { return .aborted }
                 try send(PointerStep(action:.click,phase:.end,point:start,dx:0,dy:0),live)
                 finished = p.stroke
+                if live { onTap?(sample.epoch,p.stroke,start) }
                 return .finished
             }
             guard p.kind == .pointerActive else { return .aborted }

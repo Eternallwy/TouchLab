@@ -81,30 +81,34 @@ final class AvcFrame {
 
     /** Guarded by the receiver's lock. Never evict a reference and feed its dependents. */
     static final class Pending {
+        private static final long BURST_US = 12_000, BRIDGE_US = 24_000, RECENT_OUTPUT_US = 32_000;
+        private static final int TAIL_BYTES = 32*1024, FAST_BYTES = 96*1024;
         private final ArrayDeque<AvcFrame> frames = new ArrayDeque<>();
         private final boolean relay443;
-        private boolean needsKey = true;
+        private boolean needsKey = true, bridgeUsed;
+        private long keyUs, outputUs = Long.MIN_VALUE;
         int dropped, burstFrames, overflows, relayExtra, peak;
+        int bridged, waitOverflows, capacityOverflows;
+        int expanded, overflowBytes, recentOverflows, quietOverflows;
+        long overflowSpanUs;
 
         Pending() { this(false); }
         Pending(boolean relay443) { this.relay443 = relay443; }
 
-        // A single DERP delivery can contain the whole 12-picture Mac
-        // send window. Keep tiny consecutive references only for the
-        // existing burst interval. Never delay the consumer to fill it.
-        // A repaired UDP gap can release the eight-frame reorder window
-        // in one burst. Never hold the full ordered-stream window on UDP.
-        private boolean acceptsRelayTail(AvcFrame incoming,boolean fast) {
-            if (!relay443 || frames.size()>=(fast ? 8 : 12) || incoming.number<=0) return false;
+        private int burstBytes(AvcFrame incoming) {
             int bytes = incoming.data.length;
+            for (AvcFrame f : frames) bytes += f.data.length;
+            return bytes;
+        }
+
+        private boolean consecutive(AvcFrame incoming,boolean fast) {
+            if (!relay443 || frames.size()>=(fast ? 8 : 12) || incoming.number<=0) return false;
             int expected = incoming.number-frames.size();
             if (expected<=0) return false;
             long last = frames.getFirst().arrivedUs;
             for (AvcFrame f : frames) {
                 if (f.number!=expected++ || f.width!=incoming.width || f.height!=incoming.height
                         || f.arrivedUs<last || f.arrivedUs>incoming.arrivedUs) return false;
-                bytes += f.data.length;
-                if (bytes>32_768) return false;
                 last = f.arrivedUs;
             }
             return true;
@@ -112,8 +116,46 @@ final class AvcFrame {
 
         void reset() {
             needsKey = true;
+            outputUs = Long.MIN_VALUE;
             dropped += frames.size();
             frames.clear();
+        }
+
+        // Only successful Surface submissions from this chain count. A previous
+        // IDR's last output might still have been inside MediaCodec at reset.
+        void submitted(long ptsUs, long nowUs) {
+            if (!needsKey && ptsUs>=keyUs && ptsUs<=nowUs) {
+                outputUs = nowUs;
+                bridgeUsed = false;
+            }
+        }
+
+        private boolean recentOutput(AvcFrame incoming) {
+            return outputUs!=Long.MIN_VALUE && incoming.arrivedUs>=outputUs
+                    && incoming.arrivedUs-outputUs<RECENT_OUTPUT_US;
+        }
+
+        // Ordered delivery keeps its tiny twelve-picture allowance. A UDP
+        // repair can release all eight references together. Admit a larger
+        // burst only while the decoder is progressing, still within 12 ms.
+        private boolean admitTail(AvcFrame incoming,boolean fast) {
+            if (!consecutive(incoming,fast)) return false;
+            int bytes = burstBytes(incoming);
+            if (bytes<=TAIL_BYTES) return true;
+            if (!fast || bytes>FAST_BYTES || !recentOutput(incoming)) return false;
+            expanded++;
+            return true;
+        }
+
+        // A brief UDP pause can leave three pictures in front of a fourth.
+        // Spend one recent decoder completion to bridge it, never a fifth
+        // picture or a prolonged stall. No consumer wait is introduced.
+        private boolean bridge(AvcFrame incoming,boolean fast,long span) {
+            if (!fast || frames.size()!=3 || span>=BRIDGE_US || bridgeUsed || !recentOutput(incoming)
+                    || !consecutive(incoming,true) || burstBytes(incoming)>FAST_BYTES) return false;
+            bridgeUsed = true;
+            bridged++;
+            return true;
         }
 
         // True requests a fresh keyframe. A newer IDR always supersedes older queued work.
@@ -123,6 +165,7 @@ final class AvcFrame {
             if (frame.key) {
                 reset();
                 needsKey = false;
+                keyUs = frame.arrivedUs;
             } else if (needsKey) {
                 dropped++;
                 return false;
@@ -131,7 +174,16 @@ final class AvcFrame {
                 // together. Let the worker catch up without losing the chain,
                 // but never wait to fill a batch or expand a stale backlog.
                 long span = frame.arrivedUs - frames.getFirst().arrivedUs;
-                if (span < 0 || span >= 12_000 || (frames.size()>=6 && !acceptsRelayTail(frame,fast))) {
+                boolean late = span<0 || span>=BURST_US && !bridge(frame,fast,span);
+                if (late || (frames.size()>=6 && !admitTail(frame,fast))) {
+                    if (relay443 && fast) {
+                        overflowBytes = Math.max(overflowBytes,burstBytes(frame));
+                        overflowSpanUs = Math.max(overflowSpanUs,span);
+                        if (recentOutput(frame)) recentOverflows++;
+                        else quietOverflows++;
+                    }
+                    if (late) waitOverflows++;
+                    else capacityOverflows++;
                     overflows++;
                     reset();
                     dropped++;

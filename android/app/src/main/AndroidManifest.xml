@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="dev.leo.touchlab" android:versionCode="42" android:versionName="0.1.41">
+    package="dev.leo.touchlab" android:versionCode="51" android:versionName="0.2.0">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <uses-feature android:name="android.hardware.touchscreen.multitouch" android:required="false" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -11,7 +11,7 @@
     <queries>
         <package android:name="com.baidu.input_mi" />
     </queries>
-    <application android:extractNativeLibs="true" android:label="触界 · 手势实验室" android:theme="@style/TouchLab"
+    <application android:extractNativeLibs="true" android:label="触界" android:theme="@style/TouchLab"
         android:icon="@drawable/ic_lab" android:allowBackup="false"
         android:supportsRtl="true" android:usesCleartextTraffic="false">
         <activity android:name=".PairScanner" android:exported="false" />

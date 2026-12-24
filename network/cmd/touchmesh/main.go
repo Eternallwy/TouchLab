@@ -3,6 +3,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -91,15 +93,7 @@ func selectInterface(v invite) bool {
 	// Do not retain the invitation or key in netmon's process-wide closure.
 	// Re-evaluate the OS route on TL4 auto network changes. The local
 	// control proxy is never the destination for route selection.
-	routed := func() (netip.Addr, error) {
-		c, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(remote, 41781)))
-		if err != nil {
-			return netip.Addr{}, err
-		}
-		defer c.Close()
-		return c.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap(), nil
-	}
-	chosen, err := routed()
+	chosen, err := routed(remote)
 	if v.endpoint.Fingerprint != "" {
 		local = chosen
 	}
@@ -110,7 +104,7 @@ func selectInterface(v invite) bool {
 	netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
 		ip := local
 		if auto443 {
-			addr, err := routed()
+			addr, err := routed(remote)
 			if err != nil || !addr.Is4() || addr.IsLoopback() {
 				return nil, err
 			}
@@ -124,39 +118,21 @@ func selectInterface(v invite) bool {
 	return true
 }
 
-// PingDisco initially races all candidate paths. Give direct UDP a bounded
-// head start after the first valid relay answer. tsnet keeps discovering
-// better paths while the channel is open, including after relay fallback.
-const directGrace = 1500 * time.Millisecond
-
-type routeChoice struct {
-	fallback mesh.Identity
-	until    time.Time
-}
-
-func (c *routeChoice) accept(v invite, p mesh.Identity, route mesh.Path, now time.Time) bool {
-	if !v.endpoint.Auto443 {
-		return v.auto || route.Direct == v.direct
-	}
-	if route.Direct {
-		return true
-	}
-	if c.until.IsZero() || c.fallback != p {
-		c.fallback, c.until = p, now.Add(directGrace)
-	}
-	return !now.Before(c.until)
+// Start the authenticated sync on the first verified path. In auto mode
+// tsnet continues discovery during sync, even if DERP replied first.
+func (v invite) accepts(path mesh.Path) bool {
+	return v.auto || path.Direct == v.direct
 }
 
 func peer(ctx context.Context, n *mesh.Node, name string, v invite) (mesh.Identity, bool, string) {
 	code := "nopeer"
-	var choice routeChoice
 	for ctx.Err() == nil {
 		round, end := context.WithTimeout(ctx, 2*time.Second)
 		p, ok := n.Remote(round, name)
 		if ok {
 			code = "path"
 			route, err := n.Probe(round, p)
-			if err == nil && choice.accept(v, p, route, time.Now()) {
+			if err == nil && v.accepts(route) {
 				end()
 				return p, route.Direct, ""
 			}
@@ -211,18 +187,39 @@ func run(ctx context.Context, stop context.CancelFunc, s *bufio.Scanner, v invit
 	envknob.Setenv("TS_DEBUG_PRETENDPOINT", "")
 	envknob.Setenv("TS_DEBUG_USE_DERP_ADDR", "")
 	envknob.Setenv("TS_DEBUG_USE_DERP_HTTP", "false")
+	return serveEndpoint(ctx, stop, s, v, joinEndpoint)
+}
+
+func joinEndpoint(ctx context.Context, dir, name string, v invite) (*mesh.Node, error) {
+	if v.endpoint.Fingerprint != "" {
+		return mesh.JoinEndpoint(ctx, dir, name, v.key, v.endpoint)
+	}
+	return mesh.JoinDevice(ctx, fmt.Sprintf("http://127.0.0.1:%d", v.port), dir, name, v.key, v.mac, v.pad)
+}
+
+func serveEndpoint(ctx context.Context, stop context.CancelFunc, s *bufio.Scanner, v invite,
+	join func(context.Context, string, string, invite) (*mesh.Node, error)) string {
 	lanes := [2]lane{}
 	configured := make(chan struct{})
+	ordered := os.Getenv("TOUCHLAB_SESSION") == "1"
+	var accepting atomic.Bool
+	frames := make(chan sessionFrame, sessionQueue)
 	go func() {
 		defer stop()
 		ready := false
 		for s.Scan() {
 			line := s.Text()
-			if line == "STOP" || v.role != mesh.Host {
+			if line == "STOP" {
 				return
 			}
 			op, value, ok := strings.Cut(line, " ")
-			if !ok {
+			if ok && op == "SESSION" && accepting.Load() {
+				if !enqueueSession(frames, value) {
+					return
+				}
+				continue
+			}
+			if !ok || v.role != mesh.Host {
 				return
 			}
 			switch op {
@@ -253,17 +250,16 @@ func run(ctx context.Context, stop context.CancelFunc, s *bufio.Scanner, v invit
 		name, other = other, name
 	}
 	init, end := context.WithTimeout(ctx, 18*time.Second)
-	var n *mesh.Node
-	if v.endpoint.Fingerprint != "" {
-		n, err = mesh.JoinEndpoint(init, dir, name, v.key, v.endpoint)
-	} else {
-		n, err = mesh.JoinDevice(init, fmt.Sprintf("http://127.0.0.1:%d", v.port), dir, name, v.key, v.mac, v.pad)
-	}
+	n, err := join(init, dir, name, v)
 	end()
 	if err != nil {
 		return joinFailure(v.role, err)
 	}
 	defer n.Close()
+	if v.endpoint.ServerName == "udp" {
+		stopAdvertising := n.AdvertiseIPv6(nativeCandidate(v.mac))
+		defer stopAdvertising()
+	}
 	fmt.Println("UP")
 	wait := 140 * time.Second
 	if v.role == mesh.Tablet {
@@ -310,7 +306,12 @@ func run(ctx context.Context, stop context.CancelFunc, s *bufio.Scanner, v invit
 		}
 	}
 	syncCtx, end := context.WithTimeout(ctx, 18*time.Second)
-	err = n.Synchronize(syncCtx, v.role, p)
+	var stream *mesh.Session
+	if ordered {
+		stream, err = n.OpenSession(syncCtx, v.role, p)
+	} else {
+		err = n.Synchronize(syncCtx, v.role, p)
+	}
 	end()
 	if err != nil {
 		if v.role == mesh.Tablet {
@@ -318,19 +319,26 @@ func run(ctx context.Context, stop context.CancelFunc, s *bufio.Scanner, v invit
 		}
 		return "channel"
 	}
-	// Do not contact the UDP relay before authenticated peer synchronization.
-	if v.endpoint.ServerName == "udp" {
-		relay = openRelay(ctx, v, &lanes, direct)
+	if stream != nil {
+		defer stream.Close()
 	}
-	// Leave path discovery and enrollment traffic out of payload counters.
+	// Do not contact the UDP relay before authenticated peer synchronization.
+	var udpReady <-chan struct{}
+	if v.endpoint.ServerName == "udp" {
+		relay = openRelay(ctx, v, &lanes)
+		udpReady = relay.ready
+		if !direct {
+			n.RefreshDiscovery()
+		}
+		relay.wg.Go(func() { relay.checkDirect(relay.ctx, n, p, direct) })
+	}
+	// Overlap relay validation with mesh settling. An unavailable optional
+	// relay must not add another timeout to the already synchronized path.
 	select {
 	case <-ctx.Done():
 		return ""
+	case <-udpReady:
 	case <-time.After(400 * time.Millisecond):
-	}
-	if relay != nil {
-		relay.waitForPath(ctx)
-		relay.wg.Go(func() { relay.checkDirect(relay.ctx, n, p) })
 	}
 	start, err := n.Received(ctx)
 	if err != nil {
@@ -355,9 +363,15 @@ func run(ctx context.Context, stop context.CancelFunc, s *bufio.Scanner, v invit
 	for i, ch := range []mesh.Channel{mesh.Control, mesh.Video} {
 		l := &lanes[i]
 		go func() { defer stop(); l.send(v.role, ch, relay) }()
-		go func() { defer stop(); l.deliver() }()
+		go func() { defer stop(); l.deliver(ch, relay) }()
 	}
+	output := &outputPipe{writer: os.Stdout}
+	accepting.Store(ordered)
 	fmt.Println("READY", ports[0], ports[1])
+	if stream != nil {
+		go func() { defer stop(); sendSession(ctx, stream, frames) }()
+		go func() { defer stop(); receiveSession(ctx, stream, output) }()
+	}
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
@@ -375,16 +389,35 @@ func run(ctx context.Context, stop context.CancelFunc, s *bufio.Scanner, v invit
 		if err != nil {
 			return "io"
 		}
-		var udp uint64
-		if relay != nil {
-			udp = relay.received.Load()
-		}
-		fmt.Println("STATS", d.Direct, d.Relay+udp, d.Other)
-		if relay != nil {
-			fmt.Println(relay.statsLine(udp, d.Relay))
+		var group bytes.Buffer
+		writeStats(&group, d, relay, func() mesh.P2PStats {
+			sample, done := context.WithTimeout(ctx, 100*time.Millisecond)
+			defer done()
+			return n.P2P(sample, p)
+		})
+		if !output.publish(group.Bytes()) {
+			return "io"
 		}
 		if ctx.Err() != nil {
 			return ""
+		}
+	}
+}
+
+func writeStats(w io.Writer, d mesh.Bytes, relay *udpRelay, sample func() mesh.P2PStats) {
+	var udp uint64
+	if relay != nil {
+		udp = relay.received.Load()
+	}
+	fmt.Fprintln(w, "STATS", d.Direct, d.Relay+udp, d.Other)
+	if relay != nil {
+		fmt.Fprintln(w, relay.statsLine(udp, d.Relay))
+		// Legacy readers require an uninterrupted STATS/UDPSTATS pair.
+		if os.Getenv("TOUCHLAB_ROUTE_STATS") == "1" {
+			fmt.Fprintln(w, relay.routeLine())
+			if os.Getenv("TOUCHLAB_P2P_STATS") == "1" {
+				fmt.Fprintln(w, p2pLine(sample()))
+			}
 		}
 	}
 }
@@ -394,7 +427,11 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
 	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 512), 512)
+	limit := 512
+	if os.Getenv("TOUCHLAB_SESSION") == "1" {
+		limit = sessionLine + 2
+	}
+	scanner.Buffer(make([]byte, 512), limit)
 	if !scanner.Scan() {
 		return
 	}

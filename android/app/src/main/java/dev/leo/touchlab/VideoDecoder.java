@@ -27,6 +27,7 @@ final class VideoDecoder extends Thread {
 
     // Worker-only codec state.
     private MediaCodec codec;
+    private volatile ControlTarget.Frames firstRender;
     private AvcFrame.Config config;
     private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
     private final AvcFrame.DecodeWindow window = new AvcFrame.DecodeWindow();
@@ -130,6 +131,7 @@ final class VideoDecoder extends Thread {
                 int token;
                 Surface target;
                 AvcFrame frame;
+                boolean drainFirst;
                 synchronized (this) {
                     while (current() && queue.empty() && !window.pending()) wait();
                     if (current() && queue.empty()) {
@@ -140,12 +142,16 @@ final class VideoDecoder extends Thread {
                     token = session;
                     target = surface;
                     frame = queue.poll();
+                    drainFirst = relay443 && frame!=null && !frame.key && queue.size()>=3 && fast.getAsBoolean();
                 }
                 if (token!=active) {
                     release();
                     active = token;
                 }
                 try {
+                    // In a UDP burst, release ready output before asking the
+                    // codec for another input buffer. Never wait for output here.
+                    if (drainFirst && current() && window.pending()) drain(0);
                     if (frame!=null && current()) feed(frame,target);
                     if (window.pending() && current()) {
                         drain(frame==null ? 3000 : 0);
@@ -178,6 +184,7 @@ final class VideoDecoder extends Thread {
     }
 
     private void release() {
+        firstRender = null;
         if (codec!=null) {
             try { codec.release(); } catch (RuntimeException ignored) {}
             codec = null;
@@ -236,10 +243,20 @@ final class VideoDecoder extends Thread {
                     // longer the assembly PTS. Measure from the original media
                     // timestamp, not from callback dispatch on the main looper.
                     try {
-                        codec.setOnFrameRenderedListener((c,pts,ns) -> recordRender(pts,ns),
+                        ControlTarget.Frames receipts = new ControlTarget.Frames();
+                        firstRender = receipts;
+                        int token = active;
+                        codec.setOnFrameRenderedListener((c,pts,ns) -> {
+                            if (closed || receipts != firstRender || token != session) return;
+                            recordRender(pts,ns);
+                            int number = receipts.rendered(pts);
+                            if (number > 0) view.rendered(token,target,number);
+                        },
                                 new android.os.Handler(android.os.Looper.getMainLooper()));
                     } catch (RuntimeException unsupported) {
-                        // Optional diagnostics must never prevent decoding.
+                        // Product input requires proof of presentation. Another
+                        // hardware decoder may still provide rendering callbacks.
+                        if (view.product()) throw unsupported;
                     }
                     codec.start();
                     decodeOrder = attempt==2;
@@ -325,6 +342,7 @@ final class VideoDecoder extends Thread {
         input.clear();
         input.put(frame.data,offset,length);
         if (!current()) return;
+        if (firstRender != null) firstRender.add(frame.arrivedUs,frame.number);
         codec.queueInputBuffer(index,0,length,frame.arrivedUs,frame.key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
         window.queued(frame.arrivedUs,nowUs(),frame.key,slot);
         lastInputFrame = frame.number;
@@ -419,6 +437,7 @@ final class VideoDecoder extends Thread {
         }
         long now = nowUs();
         synchronized (this) {
+            if (current()) queue.submitted(timestamp,now);
             skipped += discarded;
             outputs++;
             decodedWidth = outputWidth;
@@ -468,6 +487,11 @@ final class VideoDecoder extends Thread {
                 + " 帧，跳过旧输出 " + skipped + " 帧，解码异常 " + errors + " 次。\n"
                 + "短时突发额外接收 " + queue.burstFrames + " 帧，解码队列溢出 " + queue.overflows + " 次。\n"
                 + (relay443 ? "443 解码 · 第七帧起接收 " + queue.relayExtra + " 帧，队列峰值 " + queue.peak + " 帧。\n" : "")
+                + (relay443 ? "443 解码恢复 · 短时衔接 "+queue.bridged+" 帧，等待超限 "+queue.waitOverflows
+                        +" 次，容量超限 "+queue.capacityOverflows+" 次。\n" : "")
+                + (relay443 ? "443 解码突发 · 扩容接收 "+queue.expanded+" 帧，溢出时最多 "+queue.overflowBytes
+                        +" 字节，跨度最长 "+queue.overflowSpanUs+" 微秒，近期有输出 "+queue.recentOverflows
+                        +" 次，无输出 "+queue.quietOverflows+" 次。\n" : "")
                 + (relay443 ? "443 送显 · 相邻帧分开预约 " + separatedPairs + " 次。\n" : "")
                 + (relay443 ? "443 时序 · 上帧尚未到期 "+pendingTarget+" 次，间隔不足一次刷新 "+closeTargets
                         +" 次，积压追赶 "+relayBacklog+" 次。\n" : "")

@@ -13,7 +13,10 @@ import android.view.Gravity;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.WindowManager;
-import android.widget.Button;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.drawable.GradientDrawable;
+import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -27,6 +30,7 @@ import com.google.zxing.qrcode.QRCodeReader;
 /** Local QR-only capture. No URI intents, file access or camera use on the pairing form. */
 @SuppressWarnings("deprecation")
 public final class PairScanner extends Activity implements SurfaceHolder.Callback {
+    static final int DENIED = RESULT_FIRST_USER;
     private static final int ACCESS = 17;
     private final HandlerThread capture = new HandlerThread("pair-camera");
     private Handler worker;
@@ -48,26 +52,67 @@ public final class PairScanner extends Activity implements SurfaceHolder.Callbac
         capture.start();
         worker = new Handler(capture.getLooper());
         frame = new FrameLayout(this);
-        frame.setBackgroundColor(0xff102329);
+        frame.setBackgroundColor(PadStyle.BG);
         preview = new SurfaceView(this);
         frame.addView(preview);
         preview.getHolder().addCallback(this);
-        TextView help = new TextView(this);
-        help.setText("对准 Mac 上的触界配对码\n仅在本机识别，不保存画面");
-        help.setTextSize(17);
-        help.setTextColor(0xffffffff);
-        help.setGravity(Gravity.CENTER);
-        help.setPadding(20,80,20,32);
-        help.setBackgroundColor(0xc0102329);
-        frame.addView(help,new FrameLayout.LayoutParams(-1,-2,Gravity.TOP));
-        Button cancel = new Button(this);
-        cancel.setText("返回手动输入");
-        cancel.setOnClickListener(v -> finish());
+        frame.addView(new View(this) {
+            private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            @Override protected void onDraw(Canvas canvas) {
+                int w = getWidth(), h = getHeight();
+                float half = Math.min(dp(168),Math.min(w,h)*.26f);
+                float x = w/2f, y = h/2f;
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(0x99070b11);
+                canvas.drawRect(0,0,w,y-half,paint);
+                canvas.drawRect(0,y+half,w,h,paint);
+                canvas.drawRect(0,y-half,x-half,y+half,paint);
+                canvas.drawRect(x+half,y-half,w,y+half,paint);
+                paint.setStrokeWidth(dp(3));
+                paint.setStrokeCap(Paint.Cap.ROUND);
+                paint.setColor(PadStyle.ACCENT);
+                for (int i=0; i<4; i++) {
+                    float sx = (i & 1)==0 ? -1 : 1, sy = i<2 ? -1 : 1;
+                    float left = x+sx*half, top = y+sy*half;
+                    float arm = Math.min(dp(48),half*.3f);
+                    canvas.drawLine(left,top,left-sx*arm,top,paint);
+                    canvas.drawLine(left,top,left,top-sy*arm,paint);
+                }
+            }
+        },-1,-1);
+        TextView help = label("将 Mac 上的二维码放入框内");
+        GradientDrawable chip = new GradientDrawable();
+        chip.setColor(0xed12171d);
+        chip.setCornerRadius(dp(12));
+        help.setBackground(chip);
         FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        p.bottomMargin = (int)(getResources().getDisplayMetrics().density*52);
-        frame.addView(cancel,p);
+        p.bottomMargin = Math.min(dp(92),getResources().getDisplayMetrics().heightPixels/12);
+        frame.addView(help,p);
+        TextView cancel = label("×   取消");
+        cancel.setOnClickListener(v -> finish());
+        FrameLayout.LayoutParams start = new FrameLayout.LayoutParams(-2,-2,Gravity.TOP | Gravity.START);
+        start.topMargin = dp(36);
+        start.leftMargin = dp(20);
+        frame.addView(cancel,start);
+        TextView guide = label("扫码帮助");
+        guide.setOnClickListener(v -> Toast.makeText(this,"将摄像头对准 Mac 的触界二维码，保持稳定。二维码有效期 2 分钟。",Toast.LENGTH_LONG).show());
+        FrameLayout.LayoutParams end = new FrameLayout.LayoutParams(-2,-2,Gravity.TOP | Gravity.END);
+        end.topMargin = dp(36);
+        end.rightMargin = dp(20);
+        frame.addView(guide,end);
         setContentView(frame);
         if (!allowed()) requestPermissions(new String[]{Manifest.permission.CAMERA},ACCESS);
+    }
+    private int dp(int value) { return Math.round(value*getResources().getDisplayMetrics().density); }
+    private TextView label(String text) {
+        TextView label = new TextView(this);
+        label.setText(text);
+        label.setTextColor(PadStyle.INK);
+        label.setGravity(Gravity.CENTER);
+        label.setTextSize(16);
+        label.setMinHeight(dp(48));
+        label.setPadding(dp(20),dp(12),dp(20),dp(12));
+        return label;
     }
     private boolean allowed() {
         return checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED;
@@ -75,7 +120,7 @@ public final class PairScanner extends Activity implements SurfaceHolder.Callbac
     @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grant) {
         super.onRequestPermissionsResult(code,permissions,grant);
         if (code != ACCESS) return;
-        if (!allowed()) { finish(); return; }
+        if (!allowed()) { setResult(DENIED); finish(); return; }
         startIfReady();
     }
     @Override public void surfaceCreated(SurfaceHolder holder) { available = true; startIfReady(); }
@@ -144,7 +189,7 @@ public final class PairScanner extends Activity implements SurfaceHolder.Callbac
         release();
         runOnUiThread(() -> {
             if (turn != generation) return;
-            Toast.makeText(this,"无法使用相机，可手动输入配对信息。",Toast.LENGTH_LONG).show();
+            Toast.makeText(this,"无法使用相机，请检查权限和摄像头状态。",Toast.LENGTH_LONG).show();
             finish();
         });
     }
@@ -156,7 +201,8 @@ public final class PairScanner extends Activity implements SurfaceHolder.Callbac
                 try {
                     PlanarYUVLuminanceSource y = new PlanarYUVLuminanceSource(bytes,w,h,0,0,w,h,false);
                     String value = reader.decode(new BinaryBitmap(new HybridBinarizer(y))).getText();
-                    if ((value.startsWith("TL1|") && value.length()<=128)
+                    if ((value.startsWith("TLP1|") && value.length() <= MeshSession.MAX_CODE+5)
+                            || (value.startsWith("TL1|") && value.length()<=128)
                             || (MeshSession.isMeshCode(value) && value.length()<=MeshSession.MAX_CODE)) {
                         runOnUiThread(() -> {
                             if (generation != turn) return;

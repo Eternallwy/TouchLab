@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"tailscale.com/client/local"
 	"tailscale.com/envknob"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/ipn/store/mem"
@@ -33,6 +34,7 @@ type Identity struct {
 type Node struct {
 	server   *tsnet.Server
 	stun     bool
+	native6  bool
 	self     Identity
 	region   tailcfg.DERPRegionID
 	directIP netip.Addr
@@ -147,7 +149,8 @@ func join(ctx context.Context, control, dir, name, auth string, relay Endpoint, 
 		}
 		return nil, err
 	}
-	n.stun = relay.Auto443 && len(dm.Regions[n.region].Nodes) == 2
+	n.stun = relay.Auto443 && len(dm.Regions[n.region].Nodes) > 1
+	n.native6 = relay.Auto443 && relay.ServerName == "udp"
 	ok = true
 	return n, nil
 }
@@ -159,7 +162,7 @@ func labRegion(dm *tailcfg.DERPMap) (tailcfg.DERPRegionID, error) {
 // Only the temporary Mac controller resolves this one STUN name. Keep
 // Android's pure-Go build independent of /etc/resolv.conf. A DNS failure
 // or an answer outside the supported Cloudflare ranges omits the node.
-func discoveryNode(n *tailcfg.DERPNode) bool {
+func discoveryNode(n *tailcfg.DERPNode, name string) bool {
 	if n == nil {
 		return false
 	}
@@ -169,7 +172,7 @@ func discoveryNode(n *tailcfg.DERPNode) bool {
 		return false
 	}
 	return *n == (tailcfg.DERPNode{
-		Name: "999stun", RegionID: 999, HostName: "stun.cloudflare.com",
+		Name: name, RegionID: 999, HostName: "stun.cloudflare.com",
 		IPv4: n.IPv4, IPv6: "none", STUNPort: 3478, STUNOnly: true,
 	})
 }
@@ -181,23 +184,31 @@ func pinnedRegion(dm *tailcfg.DERPMap, endpoint Endpoint) (tailcfg.DERPRegionID,
 		return 0, bad
 	}
 	for id, region := range dm.Regions {
-		if id != 999 || region == nil || region.RegionID != id || len(region.Nodes) == 0 || len(region.Nodes) > 2 {
+		if id != 999 || region == nil || region.RegionID != id || len(region.Nodes) == 0 || len(region.Nodes) > 3 {
 			return 0, bad
 		}
 		if endpoint.Auto443 && (!endpoint.Valid() || region.NoMeasureNoHome || region.Avoid) {
 			return 0, bad
 		}
-		relay := region.Nodes[0]
-		if len(region.Nodes) == 2 {
-			// Headscale may reorder the map. Resolve roles locally without
-			// mutating the map used by tsnet, then validate both nodes.
-			stun := region.Nodes[1]
-			if relay != nil && relay.STUNOnly {
-				relay, stun = stun, relay
-			}
-			if !endpoint.Auto443 || !discoveryNode(stun) {
+		// Resolve roles without mutating tsnet's map. Only the self-hosted
+		// UDP trial can carry a second, distinct STUN-only IPv4 address.
+		var relay, primary, spare *tailcfg.DERPNode
+		for _, node := range region.Nodes {
+			switch {
+			case node == nil:
+				return 0, bad
+			case !node.STUNOnly && relay == nil:
+				relay = node
+			case endpoint.Auto443 && primary == nil && discoveryNode(node, "999stun"):
+				primary = node
+			case endpoint.Auto443 && endpoint.ServerName == "udp" && spare == nil && discoveryNode(node, "999stun2"):
+				spare = node
+			default:
 				return 0, bad
 			}
+		}
+		if spare != nil && (primary == nil || primary.IPv4 == spare.IPv4) {
+			return 0, bad
 		}
 		if relay == nil || relay.RegionID != id || relay.STUNOnly || relay.InsecureForTests || relay.DERPPort <= 0 || relay.DERPPort > 65535 ||
 			relay.IPv4 != address.String() || relay.STUNTestIP != "" || relay.CanPort80 {
@@ -205,7 +216,7 @@ func pinnedRegion(dm *tailcfg.DERPMap, endpoint Endpoint) (tailcfg.DERPRegionID,
 		}
 		// Probe selection uses node names. An alias can inadvertently pick
 		// the first (STUN-disabled) node twice.
-		if endpoint.ServerName != "" && (relay.STUNPort != -1 || relay.Name == "999stun") {
+		if endpoint.ServerName != "" && (relay.STUNPort != -1 || relay.Name == "999stun" || relay.Name == "999stun2") {
 			return 0, bad
 		}
 		if address.IsLoopback() {
@@ -234,7 +245,7 @@ func publicCandidate(endpoints []string, local []netip.Addr) bool {
 	for _, endpoint := range endpoints {
 		ap, err := netip.ParseAddrPort(endpoint)
 		ip := ap.Addr()
-		if err == nil && ap.Port() != 0 && ValidEndpointIP(ip) && !ip.IsPrivate() && !slices.Contains(local, ip) {
+		if err == nil && publicEndpoint(ap) && !slices.Contains(local, ip) {
 			return true
 		}
 	}
@@ -314,6 +325,17 @@ type Path struct {
 // Probe only an explicitly selected node. Merely having a home DERP or a
 // populated peer list is not evidence that a packet used that path.
 func (n *Node) Probe(ctx context.Context, peer Identity) (Path, error) {
+	return n.probe(ctx, peer, 0)
+}
+
+// ProbeVideo tests the outgoing leg with a padded disco packet before
+// moving video off a working relay. Match the inner IPv4/UDP datagram plus
+// WireGuard transport header and tag. The response is still a small pong.
+func (n *Node) ProbeVideo(ctx context.Context, peer Identity) (Path, error) {
+	return n.probe(ctx, peer, MaxPacket+20+8+32)
+}
+
+func (n *Node) probe(ctx context.Context, peer Identity, size int) (Path, error) {
 	if !n.hasPeer(ctx, peer) {
 		return Path{}, errors.New("mesh peer not confirmed")
 	}
@@ -321,7 +343,7 @@ func (n *Node) Probe(ctx context.Context, peer Identity) (Path, error) {
 	if err != nil {
 		return Path{}, err
 	}
-	r, err := lc.Ping(ctx, peer.IP, tailcfg.PingDisco)
+	r, err := lc.PingWithOpts(ctx, peer.IP, tailcfg.PingDisco, local.PingOpts{Size: size})
 	if err != nil || r == nil || r.Err != "" || r.IsLocalIP || r.PeerRelay != "" {
 		return Path{}, errors.New("no confirmed peer response")
 	}
@@ -329,7 +351,7 @@ func (n *Node) Probe(ctx context.Context, peer Identity) (Path, error) {
 	switch {
 	case r.Endpoint != "" && r.DERPRegionID == 0:
 		ap, err := netip.ParseAddrPort(r.Endpoint)
-		if err != nil || (n.directIP.IsValid() && ap.Addr() != n.directIP) || (!n.directIP.IsValid() && n.stop == nil && !onThisHost(ap.Addr())) || (n.stop != nil && !ValidEndpointIP(ap.Addr())) {
+		if err != nil || ap.Port() == 0 || (n.directIP.IsValid() && ap.Addr() != n.directIP) || (!n.directIP.IsValid() && n.stop == nil && !onThisHost(ap.Addr())) || (n.stop != nil && !n.validTransport(ap.Addr())) {
 			return Path{}, errors.New("unexpected direct address in local test")
 		}
 		p.Direct = true

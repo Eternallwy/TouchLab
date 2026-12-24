@@ -10,6 +10,7 @@ import (
 const (
 	backupAfter       = 135 * time.Millisecond
 	backupSpacing     = 25 * time.Millisecond
+	controlQuiet      = 100 * time.Millisecond
 	duplicateLifetime = time.Second
 )
 
@@ -30,22 +31,77 @@ func backupEligible(ch mesh.Channel, size int) bool {
 	return ch == mesh.Control && (size == 68 || size == 88) || ch == mesh.Video && size == 68
 }
 
-// A slow echo keeps UDP live, but its RTT still warrants a control copy.
-// Stop copying when the primary path falls back to the mesh.
-func (r *udpRelay) backupDue(now time.Time) bool {
-	if r.direct.Load() {
-		return false
+// Control and probes have independent budgets at the relay. The tablet
+// initiates control traffic. Only arm protection while it continues sending.
+// Reassess after one proof lifetime even when the mesh copy wins every
+// race. That gives the primary a chance to recover without competition.
+type controlTraffic struct {
+	waiting, lastSend, mirrorUntil time.Time
+}
+
+func (r *udpRelay) sentControl(now time.Time) {
+	if r.role != mesh.Tablet {
+		return
 	}
 	r.mu.Lock()
-	proof := r.lastProof
-	r.mu.Unlock()
-	return proof.live(now) && now.Sub(proof.sent) >= backupAfter
+	defer r.mu.Unlock()
+	if r.direct.Load() || !r.lastProof.live(now) {
+		return
+	}
+	c := &r.controls
+	if c.waiting.IsZero() || now.Sub(c.lastSend) >= controlQuiet || now.Sub(c.waiting) >= echoTimeout {
+		c.waiting = now
+	}
+	c.lastSend = now
+}
+
+// A transport hint cannot renew a probe, an input lease or an app ACK.
+// A mesh request at the Mac protects the return leg too, even if the UDP
+// copy won the request race. Only the Mac mirrors, preventing feedback.
+func (r *udpRelay) receivedControl(udp, delivered bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	if r.direct.Load() {
+		if !udp && delivered {
+			r.meshResponse = now
+		}
+		return
+	}
+	if udp && delivered && r.role == mesh.Tablet {
+		r.controls = controlTraffic{}
+	} else if !udp && r.role == mesh.Host && r.lastProof.live(now) {
+		r.controls.mirrorUntil = now.Add(backupAfter)
+	}
+}
+
+// A slow echo keeps UDP live, but its RTT still warrants a copy.
+// Stop copying when the primary path falls back to the mesh.
+func (r *udpRelay) backupDue(ch mesh.Channel, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.lastProof.live(now) {
+		return false
+	}
+	if r.direct.Load() {
+		return !r.meshResponse.IsZero() && now.Sub(r.meshResponse) >= backupAfter
+	}
+	if now.Sub(r.lastProof.sent) >= backupAfter {
+		return true
+	}
+	if ch != mesh.Control {
+		return false
+	}
+	c := &r.controls
+	return now.Before(c.mirrorUntil) || !c.waiting.IsZero() &&
+		now.Sub(c.waiting) >= controlQuiet && now.Sub(c.lastSend) < controlQuiet
 }
 
 // Each lane has a dedicated unbuffered handoff and a single writer. A busy
 // mesh port drops the optional copy immediately, never blocking primary UDP.
 func (r *udpRelay) startBackup(i int, send func([]byte) error) {
 	handoff := make(chan smallPacket)
+	ch := mesh.Control + mesh.Channel(i)
 	r.backup[i] = handoff
 	r.wg.Go(func() {
 		var last time.Time
@@ -55,8 +111,15 @@ func (r *udpRelay) startBackup(i int, send func([]byte) error) {
 				return
 			case packet := <-handoff:
 				now := time.Now()
-				if now.Sub(last) < backupSpacing || !r.backupDue(now) || r.ctx.Err() != nil {
+				if now.Sub(last) < backupSpacing || !r.backupDue(ch, now) || r.ctx.Err() != nil {
 					continue
+				}
+				// Use a return-path hint for one reply at most. In particular,
+				// do not mirror a whole gesture after a single duplicate.
+				if ch == mesh.Control && r.role == mesh.Host {
+					r.mu.Lock()
+					r.controls.mirrorUntil = time.Time{}
+					r.mu.Unlock()
 				}
 				last = now
 				// Failure does not invalidate the successful primary send.
@@ -67,7 +130,7 @@ func (r *udpRelay) startBackup(i int, send func([]byte) error) {
 }
 
 func (r *udpRelay) offerBackup(ch mesh.Channel, payload []byte) {
-	if !backupEligible(ch, len(payload)) || !r.backupDue(time.Now()) {
+	if !backupEligible(ch, len(payload)) || !r.backupDue(ch, time.Now()) {
 		return
 	}
 	select {

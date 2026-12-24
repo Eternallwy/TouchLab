@@ -42,11 +42,21 @@ final class LiveClient {
     // sequence of 200 ms round trips can repeatedly exhaust a 330 ms lease.
     private static final int IDLE_MS = 80, IDLE_RETRY_MS = 45;
     private static final int TERMINAL_MS = 300, RECEIPT_WAIT_MS = 150;
+    private static final int ACTIVE_MS = 40, SWIPE_QUIET_MS = 100, SWIPE_RETRY_MS = 25;
 
     private static final int HOLD_LIMIT_MS = 30000, DRAG_CONTACT_MS = 1000;
 
     static boolean strokeExpired(long heldMs, long endedMs, boolean drag) {
         return (!drag && heldMs >= HOLD_LIMIT_MS) || endedMs >= TERMINAL_MS;
+    }
+
+    // TL4 only. While the fingers rest, ask for a new ACTIVE echo sooner
+    // after a gap. Never send an IDLE (it cancels a swipe on the Mac), or
+    // duplicate a datagram here. The Go path already spaces copies by 25 ms.
+    // The last wake-up may be for cancellation, not another transmission.
+    static long heldSwipeWake(long lastSend, long inputAck) {
+        long retry = Math.max(lastSend+SWIPE_RETRY_MS,inputAck+SWIPE_QUIET_MS);
+        return Math.min(inputAck+REFRESH_MS,Math.min(lastSend+ACTIVE_MS,retry));
     }
 
     interface Listener {
@@ -59,10 +69,12 @@ final class LiveClient {
         final int id, axis;
         final long started = now();
         long lastContact = started;
-        int position, terminal;
+        int position, terminal, epoch;
         Pointer pointer;
         boolean live;
         long ended, firstTerminalSent;
+        long lastHeldSend, maxHeldGap;
+        int lastHeldProgress;
         long progressRtt;
         boolean dirty = true, sentActive, acknowledged;
         // A rotation can replace END by CANCEL and reset firstTerminalSent.
@@ -116,6 +128,12 @@ final class LiveClient {
     private boolean pointers, remoteLive;
     private boolean refreshing, overflow;
     private long freshAfter, maxGap, lastAccepted, closedAt, lastInputAck;
+    // Keep the timestamp for diagnostics even when permission is revoked.
+    // This copy must never be used for input decisions.
+    private long lastQualifiedAt;
+    private int swipeProbes, heldTimeouts;
+    private long swipeChanges, swipeRepeats;
+    private long timeoutInputAge, timeoutReplyAge, timeoutSendGap;
     private int refreshes, recovered;
     private String lastCause;
     private String failureClass;
@@ -152,6 +170,34 @@ final class LiveClient {
     private final ProgressTimes swipeTimes = new ProgressTimes(), dragTimes = new ProgressTimes(),
             scrollTimes = new ProgressTimes();
     private int pointerEpoch;
+    private boolean product, allowSwipe;
+    private int inputEpoch, lastTap;
+
+    synchronized void enableProduct() {
+        if (started) throw new IllegalStateException();
+        product = true;
+    }
+    synchronized boolean product() { return product; }
+    synchronized long clientId() { return videoPeer; }
+    synchronized int lastTap() { return lastTap; }
+
+    // Revocation and the worker's last pre-write check take the same lock.
+    // A revoked stroke never gains the epoch of a subsequent selection.
+    synchronized void target(int epoch, boolean swipe) {
+        if (!product || epoch < 0) throw new IllegalStateException();
+        if (epoch != inputEpoch || (allowSwipe && !swipe)) {
+            clearStrokes(Drop.MODE);
+            freshAfter = now();
+            wake();
+        }
+        inputEpoch = epoch;
+        allowSwipe = swipe && epoch != 0;
+    }
+
+    synchronized boolean canControl(int epoch) {
+        return product && inputEpoch > 0 && inputEpoch == epoch && remoteLive
+                && connected && !closing && !recovering() && !inputStale(now());
+    }
     private volatile boolean closing;
     private volatile Selector selector;
     private Invite videoInvite;
@@ -182,7 +228,8 @@ final class LiveClient {
     }
 
     private String swipeReport() {
-        return "三指提交 · 收到 "+submitted+" 次，入队 "+queued+" 次，终点首发 "+firstSent
+        return "三指发送 · 进度变化 "+swipeChanges+" 次，重复保活 "+swipeRepeats+" 次。\n"
+                +"三指提交 · 收到 "+submitted+" 次，入队 "+queued+" 次，终点首发 "+firstSent
                 +" 次，完成 "+finished+" 次，中止 "+aborted+" 次，已发未确认 "+(firstSent-finished-aborted)+" 次。\n"
                 +"三指未发送 · 输入暂停 "+unsent[Drop.PAUSED.ordinal()]+" 次，无匹配 "+unsent[Drop.NO_MATCH.ordinal()]
                 +" 次，参数无效 "+unsent[Drop.INVALID.ordinal()]+" 次，排队过期 "+unsent[Drop.QUEUED.ordinal()]
@@ -216,7 +263,7 @@ final class LiveClient {
     synchronized boolean recovering() { return refreshing || overflow; }
 
     private boolean inputStale(long t) {
-        if (localVideoPort==0 || !connected) return false;
+        if ((!product && localVideoPort==0) || !connected) return false;
         Stroke head = strokes.peekFirst();
         return lastInputAck==0 || t-lastInputAck>=REFRESH_MS || (relay443 && head!=null && head.receiptOnly(t));
     }
@@ -224,19 +271,25 @@ final class LiveClient {
 
     // The view checks the DOWN time, including for a delayed UP or long-press timer.
     synchronized boolean acceptsDown(long ageMs) {
-        return connected && !closing && !recovering() && !inputPaused() && ageMs >= 0
+        return (!product || (remoteLive && inputEpoch > 0)) && connected && !closing && !recovering() && !inputPaused() && ageMs >= 0
                 && (freshAfter == 0 || ageMs < now()-freshAfter);
     }
 
     synchronized String connectionReport() {
         if (lastAccepted == 0) return "";
-        long gap = Math.max(maxGap,(closedAt == 0 ? now() : closedAt)-lastAccepted);
+        long t = closedAt == 0 ? now() : closedAt;
+        long gap = Math.max(maxGap,t-lastAccepted);
         return "手势通道 · 最长无有效回执 "+gap+" 毫秒，恢复成功 "+recovered+"/"+refreshes+" 次。"
                 +(lastCause == null ? "" : "最近触发原因为"+lastCause+"。")
                 +(failureClass == null ? "" : "通道异常类型 "+failureClass+"。")
                 +"空闲心跳补发 "+idleRetries+" 次。\n"
                 +"空闲确认 "+idleRefreshes+" 次，正常心跳回执 "+idleReplies+" 次"
                 +(idleReplies==0 ? "" : "，往返中位数 "+idlePercentile(50)+" 毫秒，P95 "+idlePercentile(95)+" 毫秒")+"。\n"
+                +(localVideoPort==0 ? "" : "输入资格 · 当前有效 "+(!closing && !recovering() && !inputStale(t) ? 1 : 0)
+                        +"，距上次有效输入回执 "+inputAge(t)+" 毫秒，距上次手势回执 "+(t-lastAccepted)+" 毫秒。\n"
+                        +"三指保活 · 主动补发 "+swipeProbes+" 次，按住时超时 "+heldTimeouts
+                        +" 次，最近超时输入回执年龄 "+timeoutInputAge+" 毫秒，手势回执年龄 "+timeoutReplyAge
+                        +" 毫秒，发送最长间隔 "+timeoutSendGap+" 毫秒。\n")
                 +(relay443 ? "公网终点回执 · 停发后收到 "+delayedTerminals+" 次，超时 "+missedTerminals
                         +" 次，首发至回执最长 "+longestTerminal+" 毫秒。\n"
                         +"公网三指终点 · 超过 450 毫秒后确认 "+lateSwipeReceipts+" 次。\n"
@@ -248,6 +301,8 @@ final class LiveClient {
                 +swipeReport()
                 +(interruptions.isEmpty() ? "" : String.join("\n",interruptions)+"\n");
     }
+
+    private long inputAge(long t) { return lastQualifiedAt==0 ? 0 : t-lastQualifiedAt; }
 
     private void recordInterruption(long t, Stroke head, String cause) {
         long videoAge = videoChannel == null ? -1 : videoChannel.statusAge(t);
@@ -265,6 +320,7 @@ final class LiveClient {
         interruptions.addLast("连接后 "+(t-pairedAt)+" 毫秒 · "
                 +(head==null ? "" : head.actionName()+" · ")+stage+" · "+cause
                 +" · 距上次手势回执 "+(t-lastAccepted)+" 毫秒"
+                +(localVideoPort==0 ? "" : " · 距上次有效输入回执 "+inputAge(t)+" 毫秒")
                 +(videoAge < 0 ? "" : " · 距上次画面状态回执 "+videoAge+" 毫秒")+moveDetail);
     }
 
@@ -311,7 +367,7 @@ final class LiveClient {
     synchronized void motion(int phase, int axis, float progress) {
         if (phase==BEGIN) { lastSwipe=0; removedBeforeUp=null; }
         if (phase==END) submitted++;
-        if (!connected || closing || recovering() || inputPaused()) {
+        if (!connected || closing || recovering() || inputPaused() || (product && (!remoteLive || inputEpoch == 0 || !allowSwipe))) {
             if (phase==BEGIN) removedBeforeUp=Drop.PAUSED;
             if (phase==END) unsent[(removedBeforeUp==null ? Drop.PAUSED : removedBeforeUp).ordinal()]++;
             return;
@@ -323,7 +379,9 @@ final class LiveClient {
             if (strokes.size() >= MAX_PENDING) cancelPointers();
             if (strokes.size() >= MAX_PENDING) { overload(); return; }
             if (nextId == Integer.MAX_VALUE) { close(); return; }
-            strokes.addLast(new Stroke(++nextId,axis));
+            Stroke next = new Stroke(++nextId,axis);
+            next.epoch = inputEpoch;
+            strokes.addLast(next);
             lastSwipe=nextId;
         } else if (s != null && s.pointer == null && s.terminal == 0) {
             if (axis != s.axis || !Float.isFinite(progress) || Math.abs(progress) > 1f) {
@@ -360,6 +418,7 @@ final class LiveClient {
 
     synchronized void pointer(int kind, int phase, int epoch, boolean live, float x, float y, float u, float v) {
         if (!pointerSupported() || recovering() || inputPaused() || live != remoteLive || epoch <= 0 || epoch < pointerEpoch) return;
+        if (product && !canControl(epoch)) return;
         Pointer p = Pointer.sample(kind,epoch,x,y,u,v);
         if (epoch > pointerEpoch) {
             cancelPointers();
@@ -375,7 +434,7 @@ final class LiveClient {
             s = new Stroke(++nextId,kind);
             s.live = live;
             s.pointer = p;
-            if (tap) s.end(END);
+            if (tap) { s.end(END); lastTap = s.id; }
             strokes.addLast(s);
         } else {
             if (s == null || s.pointer == null || s.terminal != 0 || s.axis != kind
@@ -474,7 +533,7 @@ final class LiveClient {
         private long refreshFloor, readyAt, moveProbeFloor;
         private long lastIdle;
         private int current, helloAttempts;
-        private int capability = 2;
+        private int capability = product ? 3 : 2;
         private boolean waiting, bye;
         private float refreshReason;
         private int queryStroke, queryReply;
@@ -552,8 +611,16 @@ final class LiveClient {
                         lastCause = "终点首发后 "+head.relayReceiptLimit()+" 毫秒未确认";
                     } else lastCause = "松手后 300 毫秒未确认";
                 } else if (t-lastReply >= probeMs || (head!=null && inputStale(t)
-                        && !(relay443 && head.receiptWait(t,true)>0))) lastCause = "手势回执中断";
-                else return false;
+                        && !(relay443 && head.receiptWait(t,true)>0))) {
+                    lastCause = "手势回执中断";
+                    if (localVideoPort!=0 && head!=null && head.pointer==null && head.terminal==0) {
+                        heldTimeouts++;
+                        timeoutInputAge=inputAge(t);
+                        timeoutReplyAge=t-lastAccepted;
+                        // Include the silent tail, excluding time queued behind a previous UP.
+                        timeoutSendGap=head.lastHeldSend==0 ? 0 : Math.max(head.maxHeldGap,t-head.lastHeldSend);
+                    }
+                } else return false;
                 recordInterruption(t,head,lastCause);
                 moveProbeFloor=0;
                 refreshReason = head == null && !overflow ? IDLE_REFRESH :
@@ -567,6 +634,7 @@ final class LiveClient {
                 queryReply = 0;
                 refreshes++;
                 refreshing = true;
+                if (product) target(0,false);
                 overflow = false;
                 clearStrokes(Drop.REFRESH);
                 current = 0;
@@ -599,7 +667,7 @@ final class LiveClient {
             if (refreshing) return refresh(now());
             long t;
             int type, axis = 0, id = 0, position = 0;
-            boolean live = false;
+            boolean live = false, probe = false;
             Pointer pointer = null;
             long due;
             synchronized (LiveClient.this) {
@@ -630,7 +698,7 @@ final class LiveClient {
                     if (type == HELLO) {
                         // Every mesh-capable host supports capability 2. A retry at
                         // 600 ms must not disable the screen while READY is in flight.
-                        if (!waiting && localVideoPort==0) capability = Math.max(0,2-helloAttempts++/2);
+                        if (!product && !waiting && localVideoPort==0) capability = Math.max(0,2-helloAttempts++/2);
                         position = capability;
                     }
                     // Only an unanswered heartbeat needs the shorter interval.
@@ -655,11 +723,19 @@ final class LiveClient {
                                 && t-s.firstTerminalSent>=30 ? 60 : 30);
                     } else {
                         long sendAt = s.dirty ? lastActive + 4 : nextActive;
+                        boolean held = relay443 && s.pointer==null && s.terminal==0;
+                        if (held && s.sentActive && !s.dirty) {
+                            // A fresh echo can arrive before the scheduled wake.
+                            // Re-evaluate the gap instead of firing a stale timer.
+                            sendAt = heldSwipeWake(lastActive,lastInputAck);
+                            probe = t < nextActive;
+                        }
                         if (sendAt > t) return sendAt-t;
                         s.dirty = false;
                         type = ACTIVE;
                         lastActive = t;
-                        due = nextActive = t + (s.terminal == 0 ? 40 : s.terminal == END ? 25 : 1);
+                        nextActive = t + (s.terminal == 0 ? ACTIVE_MS : s.terminal == END ? 25 : 1);
+                        due = held ? heldSwipeWake(t,lastInputAck) : nextActive;
                     }
                     id = s.id;
                     axis = s.axis;
@@ -671,14 +747,25 @@ final class LiveClient {
                     }
                 }
             }
-            if (!closing) write(type,axis,id,position,live,pointer);
+            if (!closing) write(type,axis,id,position,live,pointer,probe);
             return due-t;
         }
 
         private void write(int type, int axis, int stroke, int position, boolean live, Pointer pointer)
                 throws IOException, GeneralSecurityException {
+            write(type,axis,stroke,position,live,pointer,false);
+        }
+
+        private void write(int type, int axis, int stroke, int position, boolean live, Pointer pointer, boolean probe)
+                throws IOException, GeneralSecurityException {
             long helloQuery = queryStroke==0 ? 0 : QUERY_END | queryStroke;
-            Frame f = new Frame(type,axis,live,client,++sent,type==HELLO ? helloQuery : received,stroke,position,pointer);
+            int epoch = 0;
+            if (product && stroke != 0 && pointer == null) synchronized (LiveClient.this) {
+                Stroke head = strokes.peekFirst();
+                if (head == null || head.id != stroke || head.epoch == 0 || head.epoch != inputEpoch) return;
+                epoch = head.epoch;
+            }
+            Frame f = new Frame(type,axis,live,client,++sent,type==HELLO ? helloQuery : received,stroke,position,pointer,epoch);
             ByteBuffer payload = ByteBuffer.wrap(wire.seal(f));
             synchronized (LiveClient.this) {
                 if (closing && type != BYE) return;
@@ -688,11 +775,14 @@ final class LiveClient {
                     current = strokes.peekFirst();
                     if (current == null || current.id != stroke || current.expired(now()) ||
                             (pointer != null && current.terminal == CANCEL && type != POINTER_CANCEL)) return;
+                    if (probe && (current.terminal!=0 || current.dirty || current.position!=position)) return;
                     if (current.needsNewMove && !current.sentActive && (current.terminal!=0
                             || current.lastContact==0 || now()-current.lastContact>=MAX_QUEUED_MS
                             || current.position!=position)) return;
                 }
                 if (stroke!=0 && inputStale(now())) return;
+                if (product && stroke != 0 && (!canControl(pointer == null ? epoch : pointer.epoch)
+                        || (pointer == null && !allowSwipe))) return;
                 if (channel.write(payload) != payload.capacity()) return;
                 int slot = (int)(sent % history.length);
                 history[slot] = f;
@@ -702,6 +792,24 @@ final class LiveClient {
                     lastIdle = f.seq;
                 }
                 if (current != null) {
+                    if (type==ACTIVE && current.terminal==0) {
+                        // Compare only successfully written, quantized progress within
+                        // this stroke. A zero BEGIN is neither movement nor a repeat.
+                        if (position!=current.lastHeldProgress) swipeChanges++;
+                        else if (current.sentActive) swipeRepeats++;
+                        current.lastHeldProgress=position;
+                    }
+                    if (type==ACTIVE && current.terminal==0 && localVideoPort!=0) {
+                        if (probe) swipeProbes++;
+                        if (current.lastHeldSend!=0)
+                            current.maxHeldGap=Math.max(current.maxHeldGap,sentAt[slot]-current.lastHeldSend);
+                        current.lastHeldSend=sentAt[slot];
+                        // Don't catch up in a burst if encryption or a write was delayed.
+                        if (relay443) {
+                            lastActive=sentAt[slot];
+                            nextActive=lastActive+ACTIVE_MS;
+                        }
+                    }
                     if (type == ACTIVE || type == POINTER_ACTIVE) current.sentActive = true;
                     else if (current.firstTerminalSent == 0) {
                         current.terminalWritten = true;
@@ -734,8 +842,9 @@ final class LiveClient {
             if (connected && t-lastReply >= LINK_TIMEOUT_MS) return;
             boolean direct = request.pointer != null;
             if (queried || f.type == READY || f.type == WAIT) {
-                if (request.type != HELLO || (f.live && !connected) || f.position < 0 || f.position > 65535
-                        || (f.axis != 0 && !((f.type == READY || queried) && f.axis == 2 && request.position == 2 && f.position > 0))
+                if (product && (request.position != 3 || (f.type == WAIT ? f.axis != 0 || f.live : f.axis != 3 || f.position == 0))) return;
+                if (request.type != HELLO || (!product && f.live && !connected) || f.position < 0 || f.position > 65535
+                        || (!product && f.axis != 0 && !((f.type == READY || queried) && f.axis == 2 && request.position == 2 && f.position > 0))
                         || ((f.type == WAIT || request.position == 0) && f.position != 0)
                         || (localVideoPort==0 && f.position == invite.peer.getPort())) return;
             } else if (request.position != f.position || f.axis != (direct ? 0 : request.axis)) return;
@@ -775,7 +884,7 @@ final class LiveClient {
                     if (f.ack < refreshFloor || elapsed >= probeMs) return;
                     if (readyAt == 0) {
                         if (request.type != HELLO || request.position != capability || (f.type != READY && !queried)
-                                || f.position != videoPort || f.axis != (pointers ? 2 : 0)) return;
+                                || f.position != videoPort || f.axis != (product ? 3 : pointers ? 2 : 0)) return;
                         // A mode switch can race a query even when the swipe
                         // never reached the Mac. Accept the pinned handshake
                         // but discard the result, including across IDLE retries.
@@ -818,7 +927,7 @@ final class LiveClient {
                         videoPeer = client;
                         videoPort = f.position;
                         capability = request.position;
-                        pointers = f.axis == 2;
+                        pointers = f.axis == (product ? 3 : 2);
                         pairedAt = t;
                         connected = true;
                         nextPing = t;
@@ -876,13 +985,14 @@ final class LiveClient {
                 }
                 if (remoteLive != f.live) {
                     remoteLive = f.live;
+                    if (product && !remoteLive) target(0,false);
                     // No input, including queued three-finger gestures, crosses modes.
                     clearStrokes(Drop.MODE);
                     freshAfter = t;
                     nextPing = t;
                 }
                 if (connected) {
-                    if (localVideoPort!=0) {
+                    if (product || localVideoPort!=0) {
                         // A delayed idle reply proves reachability, never permission to
                         // replay an input. Require a new DOWN after a slow interval.
                         if (keepDeadline) {
@@ -891,7 +1001,7 @@ final class LiveClient {
                         } else if (stale || elapsed>=REFRESH_MS) lastInputAck=0;
                         else {
                             if (lastAccepted!=0 && inputStale(t)) freshAfter=t;
-                            lastInputAck=t;
+                            lastQualifiedAt=lastInputAck=t;
                         }
                     }
                     if (lastAccepted != 0) maxGap = Math.max(maxGap,t-lastAccepted);

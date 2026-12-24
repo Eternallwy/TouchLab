@@ -229,6 +229,10 @@ final class TouchSurface extends View {
             if (live.contact.needsLift()) invalidate();
             live.contact.release();
         }
+        if (panel != null && panel.desktop != null && !panel.desktop.remoteTouch(e)) {
+            interrupt("本地控件或屏幕边缘");
+            return true;
+        }
         if (audit != null) audit.view(action,e.getEventTime(),e.getPointerCount());
         if (mask == MotionEvent.ACTION_DOWN) {
             if (live != null && (g.active() || downAt>=0)) interrupt("新一轮落指");
@@ -236,7 +240,7 @@ final class TouchSurface extends View {
             releaseTap();
             // Test the event timestamp: a tap on the notice can arrive after
             // the main thread has already removed it. Swallow the whole stroke.
-            if (live!=null && !panel.recovering() && e.getEventTime()<panel.recoveredUntil
+            if (live!=null && panel.desktop == null && !panel.recovering() && e.getEventTime()<panel.recoveredUntil
                     && recoveryArea(getWidth()/density,false).contains(e.getX()/density,e.getY()/density)) {
                 downAt=-1;
                 return true;
@@ -366,6 +370,18 @@ final class TouchSurface extends View {
         if (live != null && panel.video!=null) {
             LiveVideo video = panel.video;
             VideoPresentation.Mode mode = video.mode();
+            if (panel.desktop != null) {
+                if (mode == VideoPresentation.Mode.WAITING || mode == VideoPresentation.Mode.GESTURES)
+                    canvas.drawColor(PadStyle.BG);
+                if (mode == VideoPresentation.Mode.PICTURE && shown == 1 && video.dragReady()) {
+                    float x=Math.max(64,Math.min(w-64,xs[0]));
+                    float y=ys[0]>125 ? ys[0]-52 : Math.min(h-22,ys[0]+54);
+                    box(canvas,x-58,y-19,x+58,y+19,12,PadStyle.LAYER);
+                    label(canvas,"移动即可拖动",x,y,14,PadStyle.ACCENT,106,true,true);
+                }
+                canvas.restore();
+                return;
+            }
             if (mode != VideoPresentation.Mode.GESTURES) {
                 if (mode == VideoPresentation.Mode.WAITING) {
                     // Fully cover any previous display until the new surface has a frame.

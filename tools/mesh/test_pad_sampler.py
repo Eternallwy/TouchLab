@@ -46,6 +46,11 @@ class PadSamplerTest(unittest.TestCase):
             "手势通道 · 最长无有效回执 304 毫秒，恢复成功 0/0 次。空闲心跳补发 11 次。",
             "公网终点回执 · 停发后收到 1 次，超时 0 次，首发至回执最长 310 毫秒。",
             "公网迟到回执 · 保留原有效期，心跳 23 次，进度 3 次。",
+            "输入资格 · 当前有效 1，距上次有效输入回执 12 毫秒，距上次手势回执 11 毫秒。",
+            "三指保活 · 主动补发 2 次，按住时超时 1 次，最近超时输入回执年龄 331 毫秒，手势回执年龄 330 毫秒，发送最长间隔 30 毫秒。",
+            "连接后 1300 毫秒 · 三指 · 手势中 · 手势回执中断 · 距上次手势回执 330 毫秒 · 距上次有效输入回执 331 毫秒 · 距上次画面状态回执 320 毫秒",
+            "预测帧补片请求 6 次，其中整帧 3 次，请求后补齐 4 帧。",
+            "预测帧恢复 · 依赖失效 14 帧，补片超时 1 次，跨组补片 2 次。",
             "公网三指终点 · 超过 450 毫秒后确认 2 次。",
             "三指结果查询 · 发起 2 次，完成 1 次，中止 1 次，未确认 0 次。",
             "PAD_PROBE sent=715 sendMaxMs=94 writeMaxMs=1 errors=0 echoes=699 echoMaxMs=740",
@@ -66,13 +71,30 @@ class PadSamplerTest(unittest.TestCase):
             "连续帧交付间隔至少 50 ms 共 3 次，起发已达 1 次，首片才达 2 次，组帧交付才达 0 次，最长 74 ms。另有跳号长间隔 4 次。",
             "PAD_MESH direct=0 relay=1333 other=0",
             "PAD_DISCOVERY stun=1 public=1",
+            "PAD_ROUTE 1 1 3 0 1 0",
+            "PAD_P2P 1 2 3 4 2 1",
+            "PAD_WIFI held=1",
+            "PAD_SESSION frame=3 control=3 focus=4 edited=10 rejected=1 ime=4 imeMaxMs=307",
+            "三指采样 · 进度变化 27 次，边界未变 12 次，区间未变 4 次。",
+            "三指发送 · 进度变化 20 次，重复保活 6 次。",
             "443 传输 · 屏幕报告 144 Hz，匀速预约累计 40 ms，最长 1000 微秒。",
         ]
         raw = HEADER + "无实时连接\n" + HEADER + "\n".join(rows)
         raw += "\n" + DISPLAY + " TL4|secret\n实测 · 10.0.0.10\nPAD_MESH direct=0 relay=secret other=0"
         raw += "\n443 恢复 · 同一进度重复请求 3 次，延时补齐预测帧 1 帧，关键帧 2 帧。secret"
+        raw += "\nPAD_SESSION frame=3 control=3 focus=4 edited=10 rejected=1 ime=4 imeMaxMs=307 private"
         raw += "\n前一次连接摘要\n" + DISPLAY
         self.assertEqual(pad_sampler._counts(raw), "\n".join(rows))
+
+    def test_relay_video_stats_require_exact_bounded_records(self):
+        rows = ["443 解码恢复 · 短时衔接 14 帧，等待超限 3 次，容量超限 2 次。",
+                "443 解码突发 · 扩容接收 14 帧，溢出时最多 23333 字节，跨度最长 12005 微秒，近期有输出 1 次，无输出 2 次。",
+                "443 组帧 · 大预测帧 14 帧，交付才达 50 ms 共 5 次，首片至交付至少 33 ms 共 9 次，最长 89 ms。"]
+        bad = [variant for row in rows for variant in
+               (row + " TL4|secret", row[:-1], row.replace("14", "１４"), row.replace("14", "-1"),
+                row.replace("14", "1234567890123"))]
+        self.assertEqual(pad_sampler._counts(LIVE + "\n" + "\n".join(rows + bad)),
+                         "\n".join([DURATION, DISPLAY] + rows))
 
     def test_timestamp_baseline_and_deduplication(self):
         layers = "\n".join(["Background for " + LAYER, LAYER + " ; echo no",

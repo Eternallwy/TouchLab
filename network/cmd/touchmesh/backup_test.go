@@ -68,7 +68,7 @@ func TestSelectiveBackup(t *testing.T) {
 		time.Sleep(140*time.Millisecond - time.Nanosecond)
 		offer(3, 3)
 		time.Sleep(time.Nanosecond)
-		if r.backupDue(time.Now()) || r.fast() != 0 {
+		if r.backupDue(mesh.Control, time.Now()) || r.fast() != 0 {
 			t.Fatal("300 ms must fall back")
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -162,10 +162,107 @@ func TestConcurrentArrival(t *testing.T) {
 	}
 }
 
-func TestDirectProbeIntervals(t *testing.T) {
-	for misses, seconds := range []time.Duration{2, 2, 4, 8, 8, 8, 8} {
-		if directInterval(misses) != seconds*time.Second {
-			t.Fatalf("misses=%d", misses)
+func TestDirectControlBackup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &udpRelay{lastProof: udpProof{sent: time.Now(), received: time.Now()}}
+		r.direct.Store(true)
+		r.receivedControl(false, true)
+		time.Sleep(backupAfter - time.Nanosecond)
+		if r.backupDue(mesh.Control, time.Now()) {
+			t.Fatal("healthy direct path should not copy controls")
 		}
-	}
+		time.Sleep(time.Nanosecond)
+		r.receivedControl(true, true)
+		r.receivedControl(false, false)
+		if !r.backupDue(mesh.Control, time.Now()) {
+			t.Fatal("silent direct path should protect small messages")
+		}
+		r.receivedControl(false, true)
+		if r.backupDue(mesh.Control, time.Now()) {
+			t.Fatal("mesh response should end the backup")
+		}
+		time.Sleep(echoTimeout - backupAfter)
+		if r.backupDue(mesh.Control, time.Now()) {
+			t.Fatal("backup must not use expired UDP proof")
+		}
+	})
+}
+
+func TestRelayControlSilence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pad := &udpRelay{role: mesh.Tablet}
+		pad.ctx, pad.cancel = context.WithCancel(t.Context())
+		defer pad.close()
+		var count [2]int
+		for i := range count {
+			pad.startBackup(i, func([]byte) error { count[i]++; return nil })
+		}
+		synctest.Wait()
+		send := func(after time.Duration, expected int) {
+			t.Helper()
+			time.Sleep(after)
+			// Successful probe echoes can continue despite a stalled control lane.
+			pad.lastProof = udpProof{sent: time.Now(), received: time.Now()}
+			pad.sentControl(time.Now())
+			pad.offerBackup(mesh.Control, make([]byte, 68))
+			pad.offerBackup(mesh.Video, make([]byte, 68))
+			synctest.Wait()
+			if count != [2]int{expected, 0} {
+				t.Fatalf("backup sends %v, want [%d 0]", count, expected)
+			}
+		}
+		send(0, 0)
+		send(40*time.Millisecond, 0)
+		send(60*time.Millisecond-time.Nanosecond, 0)
+		send(time.Nanosecond, 1)
+		pad.receivedControl(false, true) // mesh response
+		pad.receivedControl(true, false) // its duplicate over UDP
+		send(backupSpacing-time.Nanosecond, 1)
+		send(time.Nanosecond, 2)
+		pad.receivedControl(true, true) // new primary response
+		send(40*time.Millisecond, 2)
+		send(controlQuiet, 2) // traffic gap starts a new interval
+		send(50*time.Millisecond, 2)
+		send(50*time.Millisecond, 3)
+		send(75*time.Millisecond, 4)
+		send(75*time.Millisecond, 5)
+		send(50*time.Millisecond, 5) // bounded burst expires at 300 ms
+	})
+}
+
+func TestRelayMirrorAfterMeshControl(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		host := &udpRelay{role: mesh.Host, lastProof: udpProof{sent: time.Now(), received: time.Now()}}
+		host.ctx, host.cancel = context.WithCancel(t.Context())
+		defer host.close()
+		copies := 0
+		host.startBackup(0, func([]byte) error { copies++; return nil })
+		synctest.Wait()
+		host.receivedControl(true, true)
+		if host.backupDue(mesh.Control, time.Now()) {
+			t.Fatal("ordinary UDP request triggered a mirror")
+		}
+		// The request may get through on UDP, with only the return leg lost.
+		// Its authenticated mesh duplicate must protect the next reply.
+		host.receivedControl(false, false)
+		if !host.backupDue(mesh.Control, time.Now()) || host.backupDue(mesh.Video, time.Now()) {
+			t.Fatal("mirror should protect only the control reply")
+		}
+		host.offerBackup(mesh.Control, make([]byte, 68))
+		synctest.Wait()
+		if copies != 1 || host.backupDue(mesh.Control, time.Now()) {
+			t.Fatal("each request should mirror at most one reply")
+		}
+		host.receivedControl(false, true)
+		time.Sleep(backupAfter)
+		host.lastProof = udpProof{sent: time.Now(), received: time.Now()}
+		if host.backupDue(mesh.Control, time.Now()) {
+			t.Fatal("mirror survived its deadline")
+		}
+		host.receivedControl(false, true)
+		host.lastProof = udpProof{}
+		if host.backupDue(mesh.Control, time.Now()) {
+			t.Fatal("mirror revived an unproven route")
+		}
+	})
 }

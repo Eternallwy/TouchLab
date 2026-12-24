@@ -36,12 +36,16 @@ private func superviseTrial() {
 }
 
 @main struct LabApp: App {
+    @NSApplicationDelegateAdaptor(HostLifetime.self) private var lifetime
+
     init() {
         // Launch with open -n -g --stdout ... --args --screen-preflight to check
         // the installed app's identity without a window, a prompt, or any stream.
         if CommandLine.arguments.dropFirst().elementsEqual(["--desktop-preflight"]) {
+            _ = NSApplication.shared
             let screen = CGPreflightScreenCaptureAccess()
             let input = CGPreflightPostEventAccess()
+            print("辅助功能 \(AXIsProcessTrusted() ? "已授权" : "未授权") · 独立空间 \(NSScreen.screensHaveSeparateSpaces ? "已开启" : "未开启")")
             print("触界 v\(labVersion) · 屏幕录制 \(screen ? "已授权" : "未确认授权") · 控制桌面 \(input ? "已授权" : "未确认授权")")
             fflush(stdout)
             exit(screen && input ? 0 : 1)
@@ -56,13 +60,17 @@ private func superviseTrial() {
     }
 
     var body: some Scene {
-        Window("触界 · 手势实验室",id:"main") {
-            LabView().frame(minWidth:902,minHeight:654)
-                .preferredColorScheme(.light).tint(sea)
+        Window("触界",id:"main") {
+            if CommandLine.arguments.contains("--lab") {
+                LabView().frame(minWidth:902,minHeight:654)
+                    .preferredColorScheme(.light).tint(sea)
+            } else {
+                HostHome()
+            }
         }
-        .defaultSize(width:984,height:704)
         .windowStyle(.hiddenTitleBar)
-        .windowResizability(.contentMinSize)
+        .windowResizability(.contentSize)
+        .restorationBehavior(.disabled)
     }
 }
 

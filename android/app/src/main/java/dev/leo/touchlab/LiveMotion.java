@@ -12,6 +12,7 @@ final class LiveMotion {
     private float last;
     private int axis;
     int begun, completed, cancelled;
+    private long changed, boundary, steady;
     private final Feedback preview = new Feedback(), actual = new Feedback();
 
     LiveMotion(Sink sink) { this.sink = sink; }
@@ -83,7 +84,12 @@ final class LiveMotion {
         }
         if (engine.progress != last) {
             last = engine.progress;
+            changed++;
             sink.motion(LiveClient.UPDATE,axis,last);
+        } else if (count==GestureEngine.SWIPE_FINGERS) {
+            // Count the first lift sample, never the frozen two/one-finger tail.
+            if (last==0 || Math.abs(last)==1) boundary++;
+            else steady++;
         }
     }
 
@@ -117,6 +123,7 @@ final class LiveMotion {
     String report() {
         return "\n最近一次实时连接 · 平板发起 " + begun + " 次，提交 " + completed
                 + " 次，取消 " + cancelled + " 次。\n"
+                + "三指采样 · 进度变化 "+changed+" 次，边界未变 "+boundary+" 次，区间未变 "+steady+" 次。\n"
                 + preview.summary("预演") + actual.summary("实测")
                 + "往返只计手势进度包发出至 Mac 回执，不含空闲心跳与结束包。回执不代表屏幕已显示。\n";
     }

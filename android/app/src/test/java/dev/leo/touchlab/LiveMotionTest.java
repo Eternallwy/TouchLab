@@ -76,6 +76,17 @@ public final class LiveMotionTest {
         start(); move(3,220); release(0,55);
         check(LiveClient.VERTICAL,LiveClient.CANCEL,1,.25f);
     }
+    private void progressSamples() {
+        start(); move(5,0); // Below the threshold, no locked axis yet.
+        move(390,0); move(400,0); move(450,0);
+        move(140,0); move(140,20);
+        move(-70,0); move(-90,0); release(70,0);
+        check(LiveClient.HORIZONTAL,LiveClient.CANCEL,1,.5f,0,.25f);
+        assert live.report().contains("三指采样 · 进度变化 4 次，边界未变 3 次，区间未变 1 次。");
+        start(); move(-300,0); release(-350,0);
+        check(LiveClient.HORIZONTAL,LiveClient.END,-1);
+        assert live.report().contains("三指采样 · 进度变化 5 次，边界未变 4 次，区间未变 1 次。");
+    }
     private void contactBoundaries() {
         // Large two-finger motion must not start either desktop gesture.
         for (int x : new int[]{0,280}) {
@@ -232,6 +243,7 @@ public final class LiveMotionTest {
     public static void main(String[] args) {
         new LiveMotionTest().desktop();
         new LiveMotionTest().windows();
+        new LiveMotionTest().progressSamples();
         new LiveMotionTest().contactBoundaries();
         new LiveMotionTest().interrupted();
         new LiveMotionTest().recoveryNotice();

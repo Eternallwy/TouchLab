@@ -82,6 +82,19 @@ enum PointerStreamTests {
             LivePacket.fromClient(try p.encrypted(key),key:key)
         }
         let tap = packet(1,.pointerEnd,sample(.tap,50_000,25_000))
+        var callbacks = 0
+        // Mock sink only, no native event construction or posting.
+        let probes = PointerStream { _,_ in }
+        probes.onTap = { epoch,id,p in
+            precondition(epoch == 17 && id == 1 && p == CGPoint(x:-1000,y:120))
+            callbacks += 1
+        }
+        var direct = tap
+        direct.live = true
+        for _ in 0..<5 { _ = try probes.handle(direct,bounds:screen,live:true,at:0) }
+        probes.reset()
+        _ = try probes.handle(tap,bounds:screen,live:false,at:1)
+        precondition(callbacks == 1)
         let idle = LivePacket(kind:.idle,client:1,seq:2,ack:1)
         precondition(idle.checkAck(age:0.45,mesh:false) == .fresh)
         precondition(idle.checkAck(age:0.451,mesh:false) == .expired)

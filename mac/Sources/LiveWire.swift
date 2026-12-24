@@ -21,6 +21,7 @@ struct LivePacket: Equatable {
     var stroke: UInt32 = 0
     var position: Int32 = 0
     var pointer: PointerPayload? = nil
+    var swipeEpoch: UInt32? = nil
     var progress: Double { Double(position) / 100_000 }
     var vertical: Bool { axis == 2 }
 
@@ -43,13 +44,17 @@ struct LivePacket: Equatable {
     }
 
     func encrypted(_ key: SymmetricKey) throws -> Data {
-        var data = Data([0x54,0x4c,0x47,0x31,kind.rawValue,axis,live ? 1 : 0,0])
+        var data = Data([0x54,0x4c,0x47,0x31,kind.rawValue,axis,live ? 1 : 0,swipeEpoch == nil ? 0 : 1])
         func add<T: FixedWidthInteger>(_ number: T) {
             withUnsafeBytes(of: number.bigEndian) { data.append(contentsOf:$0) }
         }
         add(client); add(seq); add(ack); add(stroke); add(position)
         if let pointer {
             add(pointer.epoch); add(pointer.x); add(pointer.y); add(pointer.u); add(pointer.v)
+        }
+        if let swipeEpoch {
+            add(swipeEpoch)
+            data.append(Data(repeating:0,count:16))
         }
         guard let wrapped = try AES.GCM.seal(data,using:key).combined else {
             throw LabFailure("无法生成配对消息")
@@ -66,13 +71,13 @@ struct LivePacket: Equatable {
                 T(bigEndian:raw.loadUnaligned(fromByteOffset:offset,as:T.self))
             }
             guard read(0) as UInt32 == 0x544c4731, let kind = Kind(rawValue:raw[4]),
-                  raw[6] <= 1, raw[7] == 0 else { return nil }
+                  raw[6] <= 1, raw[7] <= 1 else { return nil }
             var value = Self(kind:kind,axis:raw[5],live:raw[6] == 1,client:read(8),seq:read(16),ack:read(24),
                              stroke:read(32),position:read(36))
             guard value.client > 0, value.seq > 0, value.seq <= UInt64(Int64.max),
                   value.stroke <= UInt32(Int32.max) else { return nil }
             if kind == .pointerActive || kind == .pointerEnd || kind == .pointerCancel {
-                guard raw.count == 60, value.stroke > 0, value.position == 0,
+                guard raw.count == 60, raw[7] == 0, value.stroke > 0, value.position == 0,
                       let action = PointerPayload.Action(rawValue:value.axis) else { return nil }
                 let payload = PointerPayload(action:action,epoch:read(40),x:read(44),y:read(48),
                                              u:read(52),v:read(56))
@@ -80,10 +85,17 @@ struct LivePacket: Equatable {
                 value.pointer = payload
                 return value
             }
-            guard raw.count == 40, !value.live else { return nil }
+            guard !value.live else { return nil }
+            if raw[7] == 1 {
+                guard raw.count == 60, [.active,.end,.cancel].contains(kind),
+                      raw[44..<60].allSatisfy({ $0 == 0 }) else { return nil }
+                let epoch: UInt32 = read(40)
+                guard epoch > 0, epoch <= UInt32(Int32.max) else { return nil }
+                value.swipeEpoch = epoch
+            } else if raw.count != 40 { return nil }
             switch value.kind {
             case .hello:
-                guard value.axis == 0, value.stroke == 0, (0...2).contains(value.position) else { return nil }
+                guard value.axis == 0, value.stroke == 0, (0...3).contains(value.position) else { return nil }
             case .idle, .bye:
                 guard value.axis == 0, value.stroke == 0, value.position == 0 else { return nil }
             case .active, .end, .cancel:

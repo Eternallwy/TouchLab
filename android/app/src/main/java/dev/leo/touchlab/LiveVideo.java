@@ -25,6 +25,57 @@ final class LiveVideo extends FrameLayout implements VideoClient.Listener, Surfa
     private final VideoDecoder decoder;
     private final LiveClient client;
     private final DirectTouch direct;
+    private final boolean product;
+    private RemoteDesktop desktop;
+    private int renderedToken, renderedFrame, submittedToken;
+    boolean product() { return product; }
+
+    void attach(RemoteDesktop controller) {
+        desktop = controller;
+        addView(desktop,new LayoutParams(-1,-1));
+    }
+
+    Rect bounds() {
+        return new Rect(screen.getLeft(),screen.getTop(),screen.getRight(),screen.getBottom());
+    }
+
+    void pan(int pixels) { screen.setTranslationY(-pixels); }
+
+    synchronized boolean validEpoch(int generation) { return presentation.accepts(generation); }
+
+    synchronized boolean valid(int generation) {
+        return !closed && presentation.accepts(generation) && mode() == VideoPresentation.Mode.PICTURE
+                && renderedToken == presentation.token() && output != null && output.isValid();
+    }
+
+    // Called on the UI thread by the actual codec render callback. A submitted
+    // output or a completed video packet alone must never unlock input.
+    synchronized void rendered(int token, Surface target, int frame) {
+        if (!product || closed || !presentation.sharing() || token != presentation.token()
+                || output != target || !target.isValid()) return;
+        renderedToken = token;
+        renderedFrame = frame;
+        ui.post(this::confirmPicture);
+    }
+
+    private void confirmPicture() {
+        int frame, generation;
+        synchronized (this) {
+            if (desktop == null || renderedFrame == 0 || submittedToken != renderedToken
+                    || !valid(epoch) || screen.isLayoutRequested() || !screen.isLaidOut() || !hasWindowFocus()) return;
+            int[] size = VideoPresentation.fit(videoWidth,videoHeight,getWidth(),getHeight());
+            if (screen.getWidth() != size[0] || screen.getHeight() != size[1]) return;
+            frame = renderedFrame;
+            generation = epoch;
+            renderedFrame = 0;
+        }
+        desktop.rendered(generation,frame);
+    }
+
+    @Override public void onWindowFocusChanged(boolean focus) {
+        super.onWindowFocusChanged(focus);
+        if (focus && product) ui.post(this::confirmPicture);
+    }
     private int epoch;
     private boolean switching;
 
@@ -49,7 +100,13 @@ final class LiveVideo extends FrameLayout implements VideoClient.Listener, Surfa
         super(context);
         this.touch = touch;
         this.client = client;
-        direct = new DirectTouch(client::pointer);
+        product = client.product();
+        direct = new DirectTouch((kind,phase,generation,live,x,y,u,v) -> {
+            int before = client.lastTap();
+            client.pointer(kind,phase,generation,live,x,y,u,v);
+            if (desktop != null && kind == DirectTouch.TAP && client.lastTap() > before)
+                desktop.tapped(client.lastTap());
+        });
         setBackgroundColor(Color.BLACK);
         setMotionEventSplittingEnabled(false);
         screen = new SurfaceView(context);
@@ -174,7 +231,7 @@ final class LiveVideo extends FrameLayout implements VideoClient.Listener, Surfa
     }
 
     private boolean pointerReady() {
-        return !switching && mode()==VideoPresentation.Mode.PICTURE && presentation.accepts(epoch)
+        return (!product || client.canControl(epoch)) && !switching && mode()==VideoPresentation.Mode.PICTURE && presentation.accepts(epoch)
                 && client.pointerSupported() && output!=null && output.isValid()
                 && hasWindowFocus() && !screen.isLayoutRequested();
     }
@@ -198,7 +255,7 @@ final class LiveVideo extends FrameLayout implements VideoClient.Listener, Surfa
             // SurfaceView and touch share a parent. Use the laid-out pixel bounds,
             // including letterbox offsets, never the panel or the coded image size.
             direct.down(e.getEventTime(),now,e.getPointerId(0),e.getX(),e.getY(),
-                    screen.getLeft()-touch.getLeft(),screen.getTop()-touch.getTop(),
+                    screen.getLeft()-touch.getLeft(),Math.round(screen.getY())-touch.getTop(),
                     screen.getWidth(),screen.getHeight(),epoch,live,
                     ViewConfiguration.get(getContext()).getScaledTouchSlop(),ViewConfiguration.getLongPressTimeout());
         } else {
@@ -252,6 +309,7 @@ final class LiveVideo extends FrameLayout implements VideoClient.Listener, Surfa
 
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
         super.onLayout(changed,l,t,r,b);
+        if (product) confirmPicture();
         reportViewport();
     }
 
@@ -261,7 +319,9 @@ final class LiveVideo extends FrameLayout implements VideoClient.Listener, Surfa
         Display display = getDisplay();
         if (closed || channel==null || display==null) return 0;
         float hz = display.getRefreshRate();
-        if (touch.getLocalVisibleRect(visible)) channel.viewport(visible.width(),visible.height(),hz);
+        // IME insets translate just the picture, never the advertised viewport.
+        if (product) channel.viewport(touch.getWidth(),touch.getHeight(),hz);
+        else if (touch.getLocalVisibleRect(visible)) channel.viewport(visible.width(),visible.height(),hz);
         return hz;
     }
 
@@ -270,6 +330,7 @@ final class LiveVideo extends FrameLayout implements VideoClient.Listener, Surfa
         if (!closed && oldW>0 && oldH>0 && w>0 && h>0 && (w!=oldW || h!=oldH)) {
             resizes++;
             touch.interrupt("屏幕尺寸改变");
+            if (desktop != null) desktop.viewportChanged();
             // A stationary desktop may send no new frame after a surface resize.
             // Coalesce the inset and rotation callbacks without resetting the codec.
             ui.removeCallbacks(refreshAfterLayout);
@@ -313,6 +374,8 @@ final class LiveVideo extends FrameLayout implements VideoClient.Listener, Surfa
     private void resetDecoder(String status) {
         cancelDirect();
         int token = presentation.token();
+        if (product) client.target(0,false);
+        renderedToken = renderedFrame = submittedToken = 0;
         width = height = 0;
         decoder.reset(token,output);
         ui.post(() -> {
@@ -321,6 +384,7 @@ final class LiveVideo extends FrameLayout implements VideoClient.Listener, Surfa
             updateRateHint();
             updatePulse();
             notice = status;
+            if (desktop != null) desktop.surfaceReset();
             fps = 0;
             touch.invalidate();
         });
@@ -364,12 +428,14 @@ final class LiveVideo extends FrameLayout implements VideoClient.Listener, Surfa
         ui.post(() -> {
             synchronized (LiveVideo.this) {
                 if (closed || !presentation.presented(token)) return;
+                submittedToken = token;
             }
             if (videoWidth!=w || videoHeight!=h) {
                 videoWidth = w;
                 videoHeight = h;
                 screen.requestLayout();
             }
+            if (product) confirmPicture();
             previousTime = SystemClock.uptimeMillis();
             previousFrames = decoder.submitted();
             updateRateHint();

@@ -344,7 +344,7 @@ public final class AvcFrameTest {
         for (int n=1;n<=8;n++) assert !q.offer(new AvcFrame(new byte[256],n==1,960,624,n,n*500),true);
         assert q.peak==8 && q.relayExtra==2;
         assert q.offer(new AvcFrame(new byte[256],false,960,624,9,4500),true);
-        assert q.empty() && q.overflows==1;
+        assert q.empty() && q.overflows==1 && q.capacityOverflows==1 && q.waitOverflows==0;
     }
 
     private static void relayBurst() {
@@ -373,6 +373,120 @@ public final class AvcFrameTest {
             assert !q.offer(new AvcFrame(new byte[500],false,960,624,30,13000)) && q.empty();
             assert !q.offer(new AvcFrame(new byte[500],true,960,624,31,14000)) && q.poll().number==31;
         }
+    }
+
+    private static AvcFrame.Pending sixPredictions(int bytes) {
+        AvcFrame.Pending q = new AvcFrame.Pending(true);
+        assert !q.offer(new AvcFrame(new byte[8],true,960,624,1,10_000),true);
+        assert q.poll().key;
+        for (int n=2;n<=7;n++)
+            assert !q.offer(new AvcFrame(new byte[bytes],false,960,624,n,38_000+n*1000),true);
+        return q;
+    }
+
+    private static void udpBurst() {
+        int size = 12*1024;
+        AvcFrame seventh = new AvcFrame(new byte[size],false,960,624,8,51_998);
+        AvcFrame eighth = new AvcFrame(new byte[size],false,960,624,9,51_999);
+        AvcFrame.Pending q = sixPredictions(size);
+        q.submitted(10_000,20_000);
+        assert !q.offer(seventh,true) && !q.offer(eighth,true);
+        assert q.expanded==2 && q.relayExtra==2 && q.peak==8 && q.bridged==0;
+        for (int n=2;n<=9;n++) assert q.poll().number==n;
+        assert q.empty() && q.dropped==0;
+
+        q = sixPredictions(size);
+        q.submitted(10_000,20_000);
+        assert !q.offer(seventh,true);
+        assert q.offer(new AvcFrame(new byte[size+1],false,960,624,9,51_999),true);
+        assert q.empty() && q.dropped==8 && q.expanded==1 && q.capacityOverflows==1;
+        assert q.overflowBytes==96*1024+1 && q.overflowSpanUs==11_999 && q.recentOverflows==1;
+        assert !q.offer(eighth,true) && q.empty() : "overflow invalidates the reference chain";
+
+        q = sixPredictions(4096);
+        for (int n=8;n<=9;n++)
+            assert !q.offer(new AvcFrame(new byte[4096],false,960,624,n,49_000),true);
+        assert q.expanded==0 && q.peak==8 : "32 KiB still needs no recent output";
+        q.submitted(10_000,20_000);
+        assert q.offer(new AvcFrame(new byte[8],false,960,624,10,50_000),true) : "never a ninth";
+
+        q = sixPredictions(size);
+        q.submitted(9_999,20_000);
+        assert q.offer(seventh,true) && q.quietOverflows==1 : "output predates current key";
+        q = sixPredictions(size);
+        q.submitted(10_000,19_998);
+        assert q.offer(seventh,true) && q.quietOverflows==1 : "32 ms old output";
+        q = sixPredictions(size);
+        q.submitted(10_000,25_000);
+        assert q.offer(seventh,false) && q.expanded==0 : "ordered fallback stays at 32 KiB";
+        assert q.overflowBytes==0 && q.overflowSpanUs==0 && q.recentOverflows==0 && q.quietOverflows==0;
+
+        for (AvcFrame invalid : new AvcFrame[]{
+                new AvcFrame(new byte[size],false,960,624,8,52_000),
+                new AvcFrame(new byte[size],false,800,624,8,51_999),
+                new AvcFrame(new byte[size],false,960,624,9,51_999),
+                new AvcFrame(new byte[size],false,960,624,8,44_999)}) {
+            q = sixPredictions(size);
+            q.submitted(10_000,25_000);
+            assert q.offer(invalid,true) && q.empty() && q.expanded==0;
+            assert q.recentOverflows==1 && q.overflowBytes==7*size;
+        }
+    }
+
+    private static AvcFrame.Pending partialBurst(boolean relay) {
+        AvcFrame.Pending q = new AvcFrame.Pending(relay);
+        assert !q.offer(new AvcFrame(new byte[8],true,960,624,1,30_000),true);
+        assert q.poll().key;
+        for (int n=2;n<=4;n++)
+            assert !q.offer(new AvcFrame(new byte[24*1024],false,960,624,n,38_000+n*1000),true);
+        return q;
+    }
+
+    private static void udpBridge() {
+        AvcFrame fourth = new AvcFrame(new byte[24*1024],false,960,624,5,52_000);
+        AvcFrame.Pending q = partialBurst(true);
+        q.submitted(30_000,35_000);
+        assert !q.offer(fourth,true) && q.bridged==1 && q.burstFrames==1;
+        for (int n=2;n<=5;n++) assert q.poll().number==n;
+        assert q.empty() && q.dropped==0 && q.overflows==0;
+
+        q = partialBurst(true);
+        q.submitted(30_000,32_000);
+        assert !q.offer(new AvcFrame(new byte[8],false,960,624,5,63_999),true);
+        assert q.poll().number==2;
+        assert q.offer(new AvcFrame(new byte[8],false,960,624,6,63_999),true)
+                : "one completion cannot pay for two late fourth frames";
+        assert q.bridged==1 && q.dropped==4 && q.waitOverflows==1 && q.capacityOverflows==0;
+        assert q.recentOverflows==1 && q.quietOverflows==0 : "spent bridge still had recent output";
+        assert !q.offer(fourth,true) && q.empty() : "dependents still need an IDR";
+
+        q = partialBurst(true);
+        q.submitted(30_000,35_000);
+        assert !q.offer(fourth,true);
+        q.submitted(35_000,52_001);
+        assert q.offer(new AvcFrame(new byte[8],false,960,624,6,52_002),true) : "no fifth late picture";
+        assert q.empty() && q.dropped==5 && q.waitOverflows==1;
+
+        for (int limit=0;limit<=7;limit++) {
+            q = partialBurst(limit!=0);
+            if (limit!=1) q.submitted(limit==2 ? 29_999 : 30_000,limit==3 ? 30_000 : 35_000);
+            int width = limit==4 ? 800 : 960;
+            int number = limit==5 ? 6 : 5;
+            int size = 24*1024+(limit==6 ? 1 : 0);
+            long arrival = limit==3 ? 62_000 : limit==7 ? 64_000 : 52_000;
+            assert q.offer(new AvcFrame(new byte[size],false,width,624,number,arrival),true) : limit;
+            assert q.bridged==0 && q.empty() && q.waitOverflows==1 && q.overflows==1;
+        }
+        q = partialBurst(true);
+        q.submitted(30_000,35_000);
+        assert q.offer(fourth,false) : "ordered fallback keeps its existing deadline";
+        q = partialBurst(true);
+        q.submitted(30_000,35_000);
+        for (int n=5;n<=7;n++)
+            assert !q.offer(new AvcFrame(new byte[8],n==5,960,624,n,45_000),true);
+        assert q.offer(new AvcFrame(new byte[8],false,960,624,8,60_000),true)
+                : "new IDR invalidates prior progress";
+        assert q.waitOverflows==1 && q.bridged==0;
     }
 
     private static void highRefresh() {
@@ -420,6 +534,8 @@ public final class AvcFrameTest {
     public static void main(String[] args) {
         highRefresh();
         fastRelayClock();
+        udpBridge();
+        udpBurst();
         relayBurst();
         relayClock();
         relayPair();

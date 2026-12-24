@@ -73,7 +73,7 @@ func (p peers) smoke(ctx context.Context) error {
 		}
 	}
 	fmt.Println("PASS  control + video UDP, 68/88/1188 bytes, both directions")
-	return nil
+	return p.sessionSmoke(ctx)
 }
 
 // Only the local lab needs loopback adaptation. Each port serves one fixed

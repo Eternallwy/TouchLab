@@ -23,6 +23,7 @@ bin="$app/Contents/MacOS"
 res="$app/Contents/Resources"
 mkdir -p "$bin" "$res"
 cp mac/Resources/Info.plist "$app/Contents/Info.plist"
+cp mac/Resources/DisplayPreview.jpg "$res/"
 plist="$app/Contents/Info.plist"
 if [[ "$name" == "TouchLab-Sleep" ]]; then
   plutil -replace CFBundleIdentifier -string "$ident" "$plist"

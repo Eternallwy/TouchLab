@@ -1,0 +1,13 @@
+[Unit]
+Description=TouchLab private relay activation
+
+[Socket]
+ListenStream=/run/touchlab-relay.sock
+SocketMode=0600
+SocketUser=root
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

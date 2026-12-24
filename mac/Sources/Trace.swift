@@ -161,13 +161,16 @@ enum DockBridge {
         return (step, -position)
     }
 
-    static func event(_ step: Step, _ progress: Double, vertical: Bool = false, post: Bool = false) throws {
-        let code = tl_swipe(vertical ? 2 : 1, step.number, progress, 0, post ? 1 : 0)
+    static func event(_ step: Step, _ progress: Double, vertical: Bool = false, post: Bool = false,
+                      target: CGPoint? = nil) throws {
+        let code = target.map {
+            tl_swipe_at(vertical ? 2 : 1, step.number, progress, 0, post ? 1 : 0, $0.x, $0.y)
+        } ?? tl_swipe(vertical ? 2 : 1, step.number, progress, 0, post ? 1 : 0)
         if code == 9 { throw GestureAccessError() }
         if code != 0 {
             let reason = [1:"事件参数无效", 2:"系统未提供所需接口", 3:"无法构造事件", 4:"无法读回事件",
                           5:"轴向读回失败", 6:"手势类型读回失败", 7:"进度不一致", 8:"阶段不一致",
-                          10:"该 macOS 版本尚未适配"]
+                          10:"该 macOS 版本尚未适配", 11:"无法锁定目标屏幕"]
             throw LabFailure(reason[Int(code)] ?? "手势接口错误 \(code)")
         }
     }

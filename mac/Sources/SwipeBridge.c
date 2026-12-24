@@ -88,7 +88,7 @@ static void legacy(CGEventRef e, int axis, int stage, double amount, double spee
     CGEventSetIntegerValueField(e,165,axis);
     if (stage==4 || stage==8) CGEventSetDoubleValueField(e,axis==1?129:130,speed);
 }
-int tl_swipe(int axis, int stage, double progress, double speed, int action) {
+static int swipe(int axis, int stage, double progress, double speed, int action, const CGPoint *target) {
     if ((axis!=1 && axis!=2) || (stage!=1 && stage!=2 && stage!=4 && stage!=8) ||
         !isfinite(progress) || fabs(progress)>1.0 || !isfinite(speed) ||
         fabs(speed)>10 || (action!=0 && action!=1)) return 1;
@@ -111,6 +111,14 @@ int tl_swipe(int axis, int stage, double progress, double speed, int action) {
                 fabs(CGEventGetDoubleValueField(e,124)-progress)>0.0001) rc=4;
         }
     }
+    // Set the location on the actual events, including the legacy companion.
+    // A warp or a synthetic mouse move here would steal another display's focus.
+    if (!rc && target) {
+        CGEventSetLocation(e,*target);
+        if (companion) CGEventSetLocation(companion,*target);
+        if (!CGPointEqualToPoint(CGEventGetLocation(e),*target) ||
+            (companion && !CGPointEqualToPoint(CGEventGetLocation(companion),*target))) rc=11;
+    }
     if (!rc && action==1) {
         if (!CGPreflightPostEventAccess()) rc=9;
         else {
@@ -121,4 +129,14 @@ int tl_swipe(int axis, int stage, double progress, double speed, int action) {
     if(companion) CFRelease(companion);
     CFRelease(e);
     return rc;
+}
+
+int tl_swipe(int axis, int stage, double progress, double speed, int action) {
+    return swipe(axis,stage,progress,speed,action,NULL);
+}
+
+int tl_swipe_at(int axis, int stage, double progress, double speed, int action, double x, double y) {
+    if (!isfinite(x) || !isfinite(y) || fabs(x)>1000000 || fabs(y)>1000000) return 1;
+    CGPoint target=CGPointMake(x,y);
+    return swipe(axis,stage,progress,speed,action,&target);
 }

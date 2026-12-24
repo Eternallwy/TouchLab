@@ -57,9 +57,9 @@ if [[ "${1:-}" == --test || "${1:-}" == --replay || "${1:-build}" == build ]]; t
     javac --release 8 -encoding UTF-8 -d "$WORK/tests" \
         "$APP/deviceTest/java/dev/leo/touchlab/NetworkProbe.java" \
         "$APP/test/java/dev/leo/touchlab/NetworkProbeTest.java" \
-        "$APP/main/java/dev/leo/touchlab/"{GestureEngine,FullscreenChecks,LabExport,ImeTrial,TouchAudit,LiveWire,LiveClient,LiveMotion,VideoClient,VideoWire,VideoReorder,AvcFrame,VideoPresentation,DirectTouch,MeshSession}.java \
-        "$APP/test/java/dev/leo/touchlab/"{GestureEngineTest,FullscreenChecksTest,ImeTrialTest,TouchAuditTest,LiveMotionTest,LiveClientTest,LiveClientProbe,VideoClientTest,VideoClientProbe,AvcFrameTest,VideoPresentationTest,DirectTouchTest,PointerClientProbe,MeshSessionTest}.java
-    for suite in GestureEngineTest ImeTrialTest TouchAuditTest LiveMotionTest MeshSessionTest NetworkProbeTest LiveClientTest VideoClientTest AvcFrameTest VideoPresentationTest DirectTouchTest; do
+        "$APP/main/java/dev/leo/touchlab/"{GestureEngine,FullscreenChecks,LabExport,ImeTrial,TouchAudit,LiveWire,LiveClient,LiveMotion,VideoClient,VideoWire,VideoReorder,AvcFrame,VideoPresentation,DirectTouch,MeshSession,SessionCipher,ControlTarget,ImeCommit}.java \
+        "$APP/test/java/dev/leo/touchlab/"{GestureEngineTest,FullscreenChecksTest,ImeTrialTest,TouchAuditTest,LiveMotionTest,LiveClientTest,LiveClientProbe,VideoClientTest,VideoClientProbe,AvcFrameTest,VideoPresentationTest,DirectTouchTest,PointerClientProbe,MeshSessionTest,ProductTest}.java
+    for suite in ProductTest GestureEngineTest ImeTrialTest TouchAuditTest LiveMotionTest MeshSessionTest NetworkProbeTest LiveClientTest VideoClientTest AvcFrameTest VideoPresentationTest DirectTouchTest; do
         java -ea -cp "$WORK/tests" "dev.leo.touchlab.$suite"
     done
     java -ea -cp "$WORK/tests" dev.leo.touchlab.FullscreenChecksTest "$WORK/results.zip"
@@ -115,7 +115,7 @@ verify_apk() {
     if ! LC_ALL=C grep -aqF 'Ldev/leo/touchlab/MainActivity;' "$WORK/check.dex"; then
         echo "MainActivity is missing from classes.dex." >&2; exit 1
     fi
-    for class in dev/leo/touchlab/{LiveClient,LiveVideo,DirectTouch,PairScanner,MeshSession} com/google/zxing/qrcode/QRCodeReader; do
+    for class in dev/leo/touchlab/{LiveClient,LiveVideo,DirectTouch,PairScanner,MeshSession,RemoteDesktop,RemoteEditor,SessionStream,RoomClaim} com/google/zxing/qrcode/QRCodeReader; do
         LC_ALL=C grep -aqF "L$class;" "$WORK/check.dex"
     done
 }

@@ -9,9 +9,9 @@ struct MeshLaunch {
     let phone: LiveEndpoint?
     let command: String
     let invitation: String
-    var lightweight: Bool { invitation.hasPrefix("TL4|") }
-    var automaticTLS: Bool { invitation.hasPrefix("TL4|wan-auto|") }
-    var udp: Bool { automaticTLS && invitation.hasSuffix("|udp|") }
+    var lightweight: Bool { invitation.hasPrefix("TL4|") || invitation.hasPrefix("TL5|") }
+    var automaticTLS: Bool { invitation.hasPrefix("TL4|wan-auto|") || invitation.hasPrefix("TL5|") }
+    var udp: Bool { automaticTLS && (invitation.hasSuffix("|udp|") || invitation.hasPrefix("TL5|")) }
 
     // The requested policy is not evidence of the path carrying packets.
     var routePolicy: String {
@@ -146,7 +146,7 @@ struct MeshLaunch {
 // Classify the most recent nonempty interval, not the whole session. A brief
 // fallback must not make every later direct interval look mixed.
 struct MeshTraffic {
-    private var direct: UInt64 = 0, other: UInt64 = 0
+    private(set) var direct: UInt64 = 0, other: UInt64 = 0
     private(set) var relay: UInt64 = 0
     private(set) var route = "待确认"
 
@@ -182,6 +182,11 @@ struct MeshDatagrams {
     private(set) var fast: Bool?
     private(set) var expectedRelay: UInt64?
     private var udp: UInt64 = 0, tcp: UInt64 = 0
+    private var route = Array(repeating:UInt64(0),count:6)
+    private var acceptsRoute = false
+    private var acceptsP2P = false
+    private var discoSent: UInt64 = 0, discoReceived: UInt64 = 0
+    var selectedDirect: Bool { enabled && route[4] > route[5] }
     var canStart: Bool { !enabled || fast != nil }
     var status: String { enabled ? "\n累计中继收包  UDP \(udp) B  TCP \(tcp) B" : "" }
     var report: String { "TL_PHASE mac-udp \(udp) \(tcp) \(fast == true ? 1 : 0)" }
@@ -197,6 +202,8 @@ struct MeshDatagrams {
     mutating func expect(_ relay: UInt64) -> Bool {
         guard enabled, fast != nil, expectedRelay == nil else { return false }
         expectedRelay = relay
+        acceptsRoute = false
+        acceptsP2P = false
         return true
     }
 
@@ -208,7 +215,38 @@ struct MeshDatagrams {
               fields[3] == "0" || fields[3] == "1" else { return false }
         (udp,tcp,fast) = (u,t,fields[3] == "1")
         expectedRelay = nil
+        acceptsRoute = true
         return true
+    }
+
+    // Optional local diagnostics after a complete traffic sample. A direct
+    // pong cannot authorize the sender or stand in for received bytes.
+    mutating func routeReport(_ fields: [String]) -> String? {
+        guard acceptsRoute, fields.count == 7, fields[0] == "ROUTE" else { return nil }
+        var next = [UInt64]()
+        for (prior,field) in zip(route,fields.dropFirst()) {
+            guard field.utf8.count <= 12, let value = UInt64(field),
+                  String(value) == field, value >= prior else { return nil }
+            next.append(value)
+        }
+        acceptsRoute = false
+        route = next
+        acceptsP2P = true
+        return "TL_PHASE mac-route " + route.map(String.init).joined(separator:" ")
+    }
+
+    mutating func p2pReport(_ fields: [String]) -> String? {
+        guard acceptsP2P, fields.count == 7, fields[0] == "P2P" else { return nil }
+        var next = [UInt64]()
+        for field in fields.dropFirst() {
+            guard field.utf8.count <= 12, let value = UInt64(field), String(value) == field else { return nil }
+            next.append(value)
+        }
+        // Candidate and STUN snapshots can shrink after an interface change.
+        guard next[2] >= discoSent, next[3] >= discoReceived, next[5] <= 2 else { return nil }
+        (discoSent,discoReceived) = (next[2],next[3])
+        acceptsP2P = false
+        return "TL_PHASE mac-p2p " + next.map(String.init).joined(separator:" ")
     }
 }
 
@@ -217,7 +255,13 @@ final class LiveMesh {
     enum Event { case up, ready, stats, failed(String) }
     enum Phase: String {
         case registered, ready, requested, approved, closed
+        case confirm = "grant-confirm", scopeChanged = "grant-scope-changed"
+        case hostExit = "host-terminating", hostSleep = "host-inactive"
         case noSTUN = "mac-discovery 0 0", noCandidate = "mac-discovery 1 0", hasCandidate = "mac-discovery 1 1"
+        case hello = "session-hello", offered = "session-screens", target = "session-target"
+        case rendered = "session-rendered", unlocked = "session-ready", focus = "session-focus"
+        case edit = "session-edited", deniedEdit = "session-rejected", swipeVerified = "session-swipe-ok"
+        case swipeFailed = "session-swipe-disabled"
         case subscribed = "video-subscribed"
         case shareApproved = "share-approved", captureStarted = "capture-started"
         case shareUnavailable = "share-unavailable", sharePermission = "share-permission", captureFailed = "capture-failed"
@@ -269,6 +313,46 @@ final class LiveMesh {
         #endif
     }
 
+    func relayStages(capture c: (Int,Int,Int,Int,Int,Int), encode e: (Int,Int,Int,Int,Int,Int),
+                     admission a: (Int,Int,Int,Int,Int,Int), parallel p: (Int,Int,Int,Int,Int,Int)) {
+        #if !DEVICE_TEST
+        guard reporting && lightweight else { return }
+        print("TL_PHASE capture \(c.0) \(c.1) \(c.2) \(c.3) \(c.4) \(c.5)")
+        print("TL_PHASE encode \(e.0) \(e.1) \(e.2) \(e.3) \(e.4) \(e.5)")
+        print("TL_PHASE admission \(a.0) \(a.1) \(a.2) \(a.3) \(a.4) \(a.5)")
+        print("TL_PHASE parallel \(p.0) \(p.1) \(p.2) \(p.3) \(p.4) \(p.5)")
+        fflush(stdout)
+        #endif
+    }
+
+    func relayPredictions(_ v:(Int,Int,Int,Int,Int,Int), burst b:(Int,Int,Int,Int,Int,Int),
+                          split s:(Int,Int,Int,Int,Int,Int)) {
+        #if !DEVICE_TEST
+        guard reporting && lightweight else { return }
+        print("TL_PHASE train \(v.0) \(v.1) \(v.2) \(v.3) \(v.4) \(v.5)")
+        print("TL_PHASE burst \(b.0) \(b.1) \(b.2) \(b.3) \(b.4) \(b.5)")
+        print("TL_PHASE split \(s.0) \(s.1) \(s.2) \(s.3) \(s.4) \(s.5)")
+        fflush(stdout)
+        #endif
+    }
+
+    func relayIntake(_ v:(Int,Int,Int,Int,Int,Int)) {
+        #if !DEVICE_TEST
+        guard reporting && lightweight else { return }
+        print("TL_PHASE intake \(v.0) \(v.1) \(v.2) \(v.3) \(v.4) \(v.5)")
+        fflush(stdout)
+        #endif
+    }
+
+    func relayScreen(source s:(Int,Int,Int,Int,Int,Int), display d:(Int,Int,Int,Int,Int,Int)) {
+        #if !DEVICE_TEST
+        guard reporting && lightweight else { return }
+        print("TL_PHASE source \(s.0) \(s.1) \(s.2) \(s.3) \(s.4) \(s.5)")
+        print("TL_PHASE display \(d.0) \(d.1) \(d.2) \(d.3) \(d.4) \(d.5)")
+        fflush(stdout)
+        #endif
+    }
+
     func relayWindow(limit:Int, peak:Int, extra:Int, acks:Int, frameMS:Int, byteMS:Int) {
         #if !DEVICE_TEST
         guard reporting && lightweight else { return }
@@ -281,6 +365,22 @@ final class LiveMesh {
         #if !DEVICE_TEST
         guard reporting && lightweight else { return }
         print("TL_PHASE delivery \(count) \(peakMS) \(kbps) \(repairs) \(oversized) \(maxKey)")
+        fflush(stdout)
+        #endif
+    }
+
+    func relayRepair(unsent:Int, duplicates:Int, reserved:Int, waitMS:Int, requests:Int, packets:Int) {
+        #if !DEVICE_TEST
+        guard reporting && lightweight else { return }
+        print("TL_PHASE repair \(unsent) \(duplicates) \(reserved) \(waitMS) \(requests) \(packets)")
+        fflush(stdout)
+        #endif
+    }
+
+    func relayLarge(_ k:(Int,Int,Int,Int,Int,Int)) {
+        #if !DEVICE_TEST
+        guard reporting && lightweight, k.0+k.1+k.2+k.3 > 0 else { return }
+        print("TL_PHASE large \(k.0) \(k.1) \(k.2) \(k.3) \(k.4) \(k.5)")
         fflush(stdout)
         #endif
     }
@@ -307,6 +407,13 @@ final class LiveMesh {
     private let routePolicy: String
     private var traffic = MeshTraffic()
     private var datagrams: MeshDatagrams
+    private let configuredPace: Int? = {
+        guard let text = ProcessInfo.processInfo.environment["TOUCHLAB_RELAY_VIDEO_BPS"],
+              let value = Int(text), String(value) == text,
+              (1_000_000...30_000_000).contains(value) else { return nil }
+        return value
+    }()
+    var relayCeiling: Int? { udp && !datagrams.selectedDirect ? (reporting ? configuredPace : 7_600_000) : nil }
     var udp: Bool { datagrams.enabled }
     var fast: Bool { datagrams.fast == true }
     private let update: (Event) -> Void
@@ -317,7 +424,26 @@ final class LiveMesh {
 
     var report: String { traffic.report }
 
-    init(_ config: MeshLaunch, port: UInt16, update: @escaping (Event) -> Void) throws {
+    var incomingRecord: ((Data) -> Bool)?
+    private let sessionWriter = DispatchQueue(label:"dev.leo.touchlab.session.writer",qos:.userInitiated)
+    private var queued = 0
+    func sendRecord(_ data: Data) -> Bool {
+        guard !stopped, ready, (28...8192).contains(data.count), queued < 8 else { return false }
+        queued += 1
+        let writer = input.fileHandleForWriting
+        sessionWriter.async { [weak self] in
+            let line = "SESSION " + data.base64EncodedString() + "\n"
+            let success = (try? writer.write(contentsOf:Data(line.utf8))) != nil
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.queued -= 1
+                if !success && !self.stopped { self.update(.failed("会话通道已中断，请重新配对。")) }
+            }
+        }
+        return true
+    }
+
+    init(_ config: MeshLaunch, port: UInt16, product: Bool = false, update: @escaping (Event) -> Void) throws {
         self.update = update
         lightweight = config.lightweight
         automaticTLS = config.automaticTLS
@@ -338,6 +464,11 @@ final class LiveMesh {
         reporting = !ports.isEmpty
         process.environment = ["HOME":NSHomeDirectory(),"TMPDIR":NSTemporaryDirectory(),"PATH":"/usr/bin:/bin"]
             .merging(ports) { _,new in new }
+        if product { process.environment?["TOUCHLAB_SESSION"] = "1" }
+        if reporting && udp {
+            process.environment?["TOUCHLAB_ROUTE_STATS"] = "1"
+            process.environment?["TOUCHLAB_P2P_STATS"] = "1"
+        }
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
@@ -355,7 +486,21 @@ final class LiveMesh {
         } catch { return false }
     }
 
-    func video(_ port: UInt16) -> Bool { !stopped && port != 0 && send("VIDEO \(port)") }
+    func video(_ port: UInt16) -> Bool {
+        guard !stopped, port != 0, process.isRunning else { return false }
+        // Must precede the first SESSION message. Avoid mixing writes larger
+        // than PIPE_BUF with VIDEO or STOP on the helper's input.
+        let file = input.fileHandleForWriting
+        sessionWriter.async { [weak self] in
+            do { try file.write(contentsOf:Data("VIDEO \(port)\n".utf8)) }
+            catch {
+                DispatchQueue.main.async { [weak self] in
+                    if let self, !self.stopped { self.update(.failed("画面通道初始化失败。")) }
+                }
+            }
+        }
+        return true
+    }
 
     private func listen() async {
         do {
@@ -371,13 +516,33 @@ final class LiveMesh {
     }
 
     private func receive(_ line: String) -> Bool {
+        if line.hasPrefix("SESSION ") {
+            guard !stopped, ready, line.utf8.count <= 10932,
+                  let bytes = Data(base64Encoded:String(line.dropFirst(8))),
+                  (28...8192).contains(bytes.count) else { return false }
+            return incomingRecord?(bytes) == true
+        }
         let fields = line.components(separatedBy:" ")
         if datagrams.expectedRelay != nil || fields.first == "UDPSTATS" {
             guard ready, datagrams.record(fields) else { return false }
             #if !DEVICE_TEST
-            if reporting { print(datagrams.report); fflush(stdout) }
+            if reporting {
+                print(datagrams.report)
+                print("TL_PHASE mac-traffic \(traffic.direct) \(traffic.relay) \(traffic.other)")
+                fflush(stdout)
+            }
             #endif
             if !stopped { update(.stats) }
+            return true
+        }
+        if fields.first == "ROUTE" || fields.first == "P2P" {
+            guard ready, reporting,
+                  let sample = fields.first == "P2P" ? datagrams.p2pReport(fields) : datagrams.routeReport(fields)
+            else { return false }
+            #if !DEVICE_TEST
+            print(sample)
+            fflush(stdout)
+            #endif
             return true
         }
         if fields.first == "STATS" {
@@ -420,8 +585,12 @@ final class LiveMesh {
         guard !stopped else { return }
         stopped = true
         phase(.closed)
-        _ = send("STOP")
-        try? input.fileHandleForWriting.close()
+        incomingRecord = nil
+        let file = input.fileHandleForWriting
+        sessionWriter.async {
+            try? file.write(contentsOf:Data("STOP\n".utf8))
+            try? file.close()
+        }
         // Give the helper time to close tsnet and flush its last counters.
         // Never wait synchronously on the UI or gesture queue.
         Task {

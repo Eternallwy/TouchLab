@@ -2,7 +2,7 @@ import Foundation
 import CoreGraphics
 import ImageIO
 
-// Match the four contact markers in android/app/src/main/res/drawable/ic_lab.xml.
+// The same two display outlines and touch point used in the host and tablet.
 for points in [16,32,128,256,512] {
     for scale in [1,2] {
         let pixels = points * scale
@@ -12,19 +12,21 @@ for points in [16,32,128,256,512] {
         let ctx = CGContext(data:nil,width:pixels,height:pixels,bitsPerComponent:8,bytesPerRow:0,
           space:CGColorSpaceCreateDeviceRGB(),bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         ctx.scaleBy(x:CGFloat(pixels)/48,y:CGFloat(pixels)/48)
-        ctx.setFillColor(red:0.025,green:0.365,blue:0.335,alpha:1)
+        ctx.setFillColor(red:0.075,green:0.12,blue:0.15,alpha:1)
         ctx.addPath(CGPath(roundedRect:CGRect(x:4,y:4,width:40,height:40),cornerWidth:9,cornerHeight:9,transform:nil))
         ctx.fillPath()
-        ctx.setStrokeColor(red:0.68,green:0.99,blue:0.87,alpha:1)
-        ctx.setLineWidth(3.9)
-        ctx.setLineCap(.round)
-        for (x,y,z) in [(13,20,26),(20,15,34),(27,13,29),(34,18,26)] {
-            ctx.move(to: CGPoint(x:x,y:y))
-            ctx.addLine(to: CGPoint(x:x,y:z))
-            ctx.strokePath()
+        ctx.setStrokeColor(red:0.97,green:0.98,blue:0.99,alpha:1)
+        ctx.setLineJoin(.round)
+        ctx.setLineWidth(2.2)
+        func display(_ x:CGFloat,_ y:CGFloat) {
+            let path = CGPath(roundedRect:CGRect(x:x,y:y,width:20,height:14),cornerWidth:3,cornerHeight:3,transform:nil)
+            ctx.addPath(path)
+            ctx.drawPath(using:.fillStroke)
         }
-        ctx.setFillColor(red:1,green:1,blue:1,alpha:1)
-        ctx.fillEllipse(in:CGRect(x:25,y:34,width:4,height:4))
+        display(10,21)
+        display(18,13)
+        ctx.setFillColor(red:0.18,green:0.77,blue:0.71,alpha:1)
+        ctx.fillEllipse(in:CGRect(x:22,y:18,width:4.6,height:4.6))
         let file = CGImageDestinationCreateWithURL(path as CFURL,"public.png" as CFString,1,nil)!
         CGImageDestinationAddImage(file,ctx.makeImage()!,nil)
         precondition(CGImageDestinationFinalize(file))

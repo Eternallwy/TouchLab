@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1104" height="478" viewBox="0 0 1104 478" role="img" aria-labelledby="title desc">
+<title id="title">触界 · Mac、Android Pad 与北京服务端目标架构</title>
+<desc id="desc">Pad 向 Mac 发起操作，Mac 向 Pad 传画面。直连优先，必要时经北京中继。两端都主动连接配对服务，实际控制权由 Mac 签发或撤销。</desc>
+<defs>
+ <style>
+ text{font-family:"PingFang SC","Noto Sans CJK SC","Microsoft YaHei",sans-serif;fill:#E8EAED;font-size:16px}
+ .heading{font-weight:600;font-size:23px}.minor{font-size:14px;fill:#ADB7C1}.key{fill:#65DBCD;font-size:15px;font-weight:600}.sec{font-weight:600;font-size:17px}.num{font-family:Menlo,monospace;font-size:14px;fill:#65DBCD}.fine{stroke:#364049;fill:none}.data{stroke:#49CCBC;stroke-width:2;fill:none}.relay{fill:none;stroke:#9CAAB9;stroke-width:1.6}.signal{stroke:#9CAAB9;stroke-width:1.6;stroke-dasharray:5 5;fill:none}
+ </style>
+ <marker id="green" markerWidth="7" markerHeight="7" refX="5" refY="3" orient="auto-start-reverse"><path d="M0 0L6 3 0 6Z" fill="#49CCBC"/></marker>
+ <marker id="grey" markerWidth="7" markerHeight="7" refX="5" refY="3" orient="auto-start-reverse"><path d="M0 0L6 3 0 6Z" fill="#9CAAB9"/></marker>
+ <g id="box"><rect width="274" height="382" rx="18" fill="#1A1D22" stroke="#3A434B"/><path class="fine" d="M22 96H252M22 180H252M22 264H252"/></g>
+</defs>
+<rect width="1104" height="478" rx="18" fill="#0E1013"/>
+<g transform="translate(12 12)">
+<use href="#box"/>
+<g stroke="#65DBCD" fill="none" stroke-width="2.2"><rect x="23" y="28" width="41" height="31" rx="5"/><path d="M40 54h7"/></g>
+<text x="83" y="43" class="heading">Android Pad</text><text x="83" y="68" class="minor">选择与操作</text>
+<text x="22" y="127" class="sec">会话与选屏</text><text x="22" y="155" class="minor">扫码、屏幕布局、首帧确认</text>
+<text x="22" y="211" class="sec">触控与输入法</text><text x="22" y="239" class="minor">手势识别、中文本地组词</text>
+<text x="22" y="295" class="sec">画面呈现</text><text x="22" y="323" class="minor">组帧、解码、画布平移</text>
+<text x="22" y="361" class="key">Go 网络助手</text><text x="252" y="361" class="minor" text-anchor="end">主动出站</text>
+</g>
+<g transform="translate(818 12)">
+<use href="#box"/>
+<g stroke="#65DBCD" fill="none" stroke-width="2.2"><rect x="23" y="27" width="42" height="29" rx="4"/><path d="M44 56v8m-11 0h22"/></g>
+<text x="83" y="43" class="heading">Mac 主机</text><text x="83" y="68" class="minor">授权与执行</text>
+<text x="22" y="127" class="sec">本机授权</text><text x="22" y="155" class="minor">共享范围、控制权限、停止</text>
+<text x="22" y="211" class="sec">输入路由</text><text x="22" y="239" class="minor">目标屏、窗口、可编辑焦点</text>
+<text x="22" y="295" class="sec">画面采集与编码</text><text x="22" y="323" class="minor">ScreenCaptureKit、硬件 AVC</text>
+<text x="22" y="361" class="key">Go 网络助手</text><text x="252" y="361" class="minor" text-anchor="end">主动出站</text>
+</g>
+<g text-anchor="middle">
+<text x="552" y="34" class="key">优先直连 · 端到端加密</text>
+<text x="552" y="72">点按与手势　/　选屏与确认文字</text><path class="data" d="M286 88H815" marker-end="url(#green)"/>
+<text x="552" y="120">桌面画面　/　焦点与操作回执</text><path class="data" d="M818 136H289" marker-end="url(#green)"/>
+<rect x="378" y="179" width="348" height="215" rx="16" fill="#131B1F" stroke="#395455"/>
+<text x="552" y="213" class="heading">北京服务端</text>
+<path class="fine" d="M399 231H705M399 310H705"/>
+<text x="552" y="259" class="sec">配对、会合与租约</text>
+<text x="552" y="284" class="minor">一次领取 · 节点隔离 · 过期回收</text>
+<text x="552" y="339" class="sec">密文转发与短时补片</text>
+<text x="552" y="364" class="minor">UDP 443　/　DERP 回退</text>
+<text x="332" y="254" class="minor">会合</text><text x="772" y="254" class="minor">会合</text>
+<path class="signal" d="M286 269H375" marker-end="url(#grey)"/><path class="signal" d="M818 269H729" marker-end="url(#grey)"/>
+<text x="332" y="333" class="minor">中继</text><text x="772" y="333" class="minor">中继</text>
+<path class="relay" d="M290 349H374" marker-start="url(#grey)" marker-end="url(#grey)"/><path class="relay" d="M730 349H814" marker-start="url(#grey)" marker-end="url(#grey)"/>
+</g>
+<path class="fine" d="M12 423H1092"/>
+<text x="14" y="456" class="key">触界　/　正式版目标架构</text>
+<text x="1090" y="456" class="minor" text-anchor="end">北京负责会合与转发。Mac 决定谁能看、能控制哪块屏，也能随时撤销。</text>
+</svg>
