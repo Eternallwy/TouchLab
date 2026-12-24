@@ -10,6 +10,7 @@ import (
 const (
 	backupAfter       = 135 * time.Millisecond
 	backupSpacing     = 25 * time.Millisecond
+	controlSpacing    = 70 * time.Millisecond
 	controlQuiet      = 100 * time.Millisecond
 	duplicateLifetime = time.Second
 )
@@ -33,10 +34,10 @@ func backupEligible(ch mesh.Channel, size int) bool {
 
 // Control and probes have independent budgets at the relay. The tablet
 // initiates control traffic. Only arm protection while it continues sending.
-// Reassess after one proof lifetime even when the mesh copy wins every
-// race. That gives the primary a chance to recover without competition.
+// Return to the slower cadence after one proof lifetime even when the
+// mesh copy wins every race, so the primary can demonstrate recovery.
 type controlTraffic struct {
-	waiting, lastSend, mirrorUntil time.Time
+	waiting, lastSend, lastCopy, mirrorUntil time.Time
 }
 
 func (r *udpRelay) sentControl(now time.Time) {
@@ -69,7 +70,9 @@ func (r *udpRelay) receivedControl(udp, delivered bool) {
 		return
 	}
 	if udp && delivered && r.role == mesh.Tablet {
-		r.controls = controlTraffic{}
+		// A primary response ends acceleration, but cannot replenish the
+		// periodic copy budget on every packet of a fast gesture.
+		r.controls.waiting = time.Time{}
 	} else if !udp && r.role == mesh.Host && r.lastProof.live(now) {
 		r.controls.mirrorUntil = now.Add(backupAfter)
 	}
@@ -80,6 +83,10 @@ func (r *udpRelay) receivedControl(udp, delivered bool) {
 func (r *udpRelay) backupDue(ch mesh.Channel, now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.backupDueLocked(ch, now)
+}
+
+func (r *udpRelay) backupDueLocked(ch mesh.Channel, now time.Time) bool {
 	if !r.lastProof.live(now) {
 		return false
 	}
@@ -93,8 +100,29 @@ func (r *udpRelay) backupDue(ch mesh.Channel, now time.Time) bool {
 		return false
 	}
 	c := &r.controls
-	return now.Before(c.mirrorUntil) || !c.waiting.IsZero() &&
-		now.Sub(c.waiting) >= controlQuiet && now.Sub(c.lastSend) < controlQuiet
+	if r.role == mesh.Host {
+		return now.Before(c.mirrorUntil)
+	}
+	// Only the Pad starts periodic protection, using the current packet
+	// after a successful UDP write. Nothing is scheduled while idle.
+	return r.role == mesh.Tablet && !c.lastSend.IsZero() && now.Sub(c.lastSend) < controlQuiet &&
+		(now.Sub(c.lastCopy) >= controlSpacing || !c.waiting.IsZero() && now.Sub(c.waiting) >= controlQuiet)
+}
+
+// Recheck the path and spend the budget together. A busy writer never
+// consumes a new copy slot. A failed optional write still counts.
+func (r *udpRelay) reserveBackup(ch mesh.Channel, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.backupDueLocked(ch, now) {
+		return false
+	}
+	if ch == mesh.Control && !r.direct.Load() {
+		r.controls.lastCopy = now
+		// One request protects at most one reply, even if UDP got there first.
+		r.controls.mirrorUntil = time.Time{}
+	}
+	return true
 }
 
 // Each lane has a dedicated unbuffered handoff and a single writer. A busy
@@ -111,15 +139,8 @@ func (r *udpRelay) startBackup(i int, send func([]byte) error) {
 				return
 			case packet := <-handoff:
 				now := time.Now()
-				if now.Sub(last) < backupSpacing || !r.backupDue(ch, now) || r.ctx.Err() != nil {
+				if now.Sub(last) < backupSpacing || r.ctx.Err() != nil || !r.reserveBackup(ch, now) {
 					continue
-				}
-				// Use a return-path hint for one reply at most. In particular,
-				// do not mirror a whole gesture after a single duplicate.
-				if ch == mesh.Control && r.role == mesh.Host {
-					r.mu.Lock()
-					r.controls.mirrorUntil = time.Time{}
-					r.mu.Unlock()
 				}
 				last = now
 				// Failure does not invalidate the successful primary send.

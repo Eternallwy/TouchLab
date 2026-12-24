@@ -22,6 +22,9 @@ final class ControlTarget {
     private int request, desired, epoch, visible, sent, tap, focus, nextEdit, lastEdit;
     private int keyboard, nextKeyboard, lastScreenTap;
     private boolean keyboardSupported, manualKeyboard, keyboardAfterEdits;
+    private int resumeFocus, resumeKeyboard;
+    private long resumeBefore, pausedHeartbeat;
+    private boolean hostHeld;
     private int renderedEpoch, renderedFrame, interruptedRequest, interruptedEpoch;
     private boolean target, ready, live, swipe, needsResume, inputPaused, held;
 
@@ -54,6 +57,9 @@ final class ControlTarget {
     boolean focusExpired(long ageMillis) { return hasSource() && focus == 0 && ageMillis >= 1500; }
     int focus() { return focus; }
     int outstanding() { return nextEdit - lastEdit; }
+    boolean room(int count) {
+        return active() && focus > 0 && count > 0 && count <= 8-outstanding() && nextEdit <= Integer.MAX_VALUE-count;
+    }
 
     boolean offer(Screen[] entries,int revision,boolean control) {
         if (entries.length == 0 || entries.length > 32) throw new IllegalArgumentException();
@@ -80,7 +86,7 @@ final class ControlTarget {
     void pauseInput() {
         if (!active()) return;
         inputPaused = true;
-        blur();
+        if (!resumingKeyboard() || keyboard != 0) blur();
     }
 
     // Only an ordered host update for a confirmed control target can lift
@@ -90,6 +96,7 @@ final class ControlTarget {
                 || token != desired || token != visible || held == next) return false;
         if (next) pauseInput();
         held = next;
+        if (held && resumingKeyboard()) hostHeld = true;
         swipe = gestures;
         return true;
     }
@@ -199,6 +206,39 @@ final class ControlTarget {
         return true;
     }
 
+    // The old editor is already revoked. Keep only the identifiers needed
+    // for the host to compare its original receiver against a fresh one.
+    boolean rememberKeyboard(int sequence,int id,int pending,long time,long heartbeat) {
+        if (!inputPaused || !manualKeyboard || !ready || visible != desired || sequence <= 0
+                || id <= 0 || pending != 0 || resumingKeyboard()) return false;
+        resumeKeyboard = sequence;
+        resumeFocus = id;
+        pausedHeartbeat = heartbeat;
+        resumeBefore = time+1400;
+        hostHeld = held;
+        return true;
+    }
+
+    boolean resumingKeyboard() { return resumeFocus > 0; }
+    int previousKeyboard() { return resumeKeyboard; }
+    int previousFocus() { return resumeFocus; }
+    boolean resumeExpired(long time) { return resumingKeyboard() && time >= resumeBefore; }
+    boolean canResumeKeyboard(long time,long heartbeat) {
+        return resumingKeyboard() && canRequestKeyboard() && manualKeyboard && !resumeExpired(time)
+                && heartbeat-pausedHeartbeat >= 2;
+    }
+
+    boolean revokedBeforeHold(int generation,int sequence,int id) {
+        return resumingKeyboard() && keyboard == 0 && generation == epoch && !hostHeld && sequence == resumeKeyboard
+                && (id == 0 || id == resumeFocus);
+    }
+
+    private void forgetKeyboard() {
+        resumeFocus = resumeKeyboard = 0;
+        resumeBefore = pausedHeartbeat = 0;
+        hostHeld = false;
+    }
+
     // Manual requests share neither IDs nor timing with UDP taps. Never recycle
     // a request number within this session, even across a pause or a new screen.
     int requestKeyboard() {
@@ -216,7 +256,8 @@ final class ControlTarget {
     }
 
     boolean grant(int generation,int stroke,int sequence,int id) {
-        if (!sourceMatches(generation,stroke,sequence) || focus != 0 || id <= 0) return false;
+        if (!sourceMatches(generation,stroke,sequence) || focus != 0 || id <= 0 || id == resumeFocus) return false;
+        forgetKeyboard();
         focus = id;
         return true;
     }
@@ -239,6 +280,7 @@ final class ControlTarget {
     }
 
     void blur() {
+        forgetKeyboard();
         keyboardAfterEdits = false;
         tap = keyboard = focus = nextEdit = lastEdit = 0;
     }
@@ -248,7 +290,7 @@ final class ControlTarget {
     }
 
     int allocateEdit(int id) {
-        if (!matches(epoch,id) || outstanding() >= 8 || nextEdit == Integer.MAX_VALUE) return 0;
+        if (!matches(epoch,id) || !room(1)) return 0;
         return ++nextEdit;
     }
 

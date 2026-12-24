@@ -198,9 +198,8 @@ final class VideoReorder {
 
     void receive(Packet p, long now) {
         if (p.epoch != epoch || p.frame <= retired || p.status()) return;
-        // A full-hole request could not know the original frame type.
-        // A late key must always retain its own assembly deadlines.
-        if (p.frame==pendingPrediction && p.key()) pendingPrediction = 0;
+        // Keep a whole-frame repair alive through expiry. Clearing it here
+        // would let a 40 ms old successor retire an in-time IDR as a gap.
         expire(now,p);
         if (p.frame <= retired) return;
         // A missing number could still be a reordered IDR. Only skip the
@@ -229,6 +228,9 @@ final class VideoReorder {
             frames.add(at,new Frame(p,now));
         }
         Frame frame = frames.get(at);
+        // Once the missing predecessor is known to be an IDR, its own
+        // assembly deadline takes over from the prediction repair timer.
+        if (frame.key && frame.number==pendingPrediction) pendingPrediction = 0;
         if (frame.put(p,now) && frame.key && frame.number > retired+1) {
             discardThrough(frame.number-1);
         }

@@ -46,6 +46,12 @@ final class LiveClient {
 
     private static final int HOLD_LIMIT_MS = 30000, DRAG_CONTACT_MS = 1000;
 
+    // Only fresh IDLE probes can cross a pause. Never retry a gesture or
+    // increase the normal connected heartbeat rate.
+    static int idleRetryMs(boolean recovering, long quietMs) {
+        return recovering && quietMs < MESH_PROBE_MS ? 25 : IDLE_RETRY_MS;
+    }
+
     static boolean strokeExpired(long heldMs, long endedMs, boolean drag) {
         return (!drag && heldMs >= HOLD_LIMIT_MS) || endedMs >= TERMINAL_MS;
     }
@@ -173,6 +179,7 @@ final class LiveClient {
     private boolean product, allowSwipe;
     private int inputEpoch, lastTap;
     private long inputRevision;
+    private long keyboardHeartbeat, keyboardAfter, lastKeyboardEcho;
     private boolean unknownRelease;
 
     synchronized void enableProduct() {
@@ -183,6 +190,20 @@ final class LiveClient {
     synchronized long clientId() { return videoPeer; }
     synchronized int lastTap() { return lastTap; }
     synchronized long inputRevision() { return inputRevision; }
+    synchronized long markKeyboardPause() {
+        keyboardAfter = now();
+        return keyboardHeartbeat;
+    }
+    synchronized long keyboardHeartbeat() { return keyboardHeartbeat; }
+
+    // Count only distinct, fresh IDLE round trips. A burst of old replies
+    // cannot replace a second heartbeat acknowledging the preceding echo.
+    private void keyboardEcho(Frame request,Frame reply,long sentAt) {
+        if (product && reply.live && sentAt > keyboardAfter && request.ack >= lastKeyboardEcho) {
+            lastKeyboardEcho = reply.seq;
+            keyboardHeartbeat++;
+        }
+    }
     synchronized boolean takeUnknownRelease() {
         boolean unknown = unknownRelease;
         unknownRelease = false;
@@ -734,7 +755,8 @@ final class LiveClient {
                     }
                     // Only an unanswered heartbeat needs the shorter interval.
                     // A gesture always takes precedence over idle traffic.
-                    due = nextPing = t + (connected ? IDLE_RETRY_MS : 300);
+                    due = nextPing = t + (connected
+                            ? idleRetryMs(product && idleProbeFloor!=0, t-lastReply) : 300);
                 } else {
                     if (s.lostContact(t)) s.end(CANCEL);
                     if (s.expired(t) || (relay443 && inputStale(t))) return Math.max(1,s.receiptWait(t,relay443));
@@ -894,6 +916,7 @@ final class LiveClient {
                         // Only move the sequence forward. The second IDLE must
                         // acknowledge this new reply before any fresh DOWN.
                         if (!f.live) target(0,false);
+                        keyboardEcho(request,f,sentAt[slot]);
                         received = f.seq;
                         maxAck = f.ack;
                         idleProbeFloor = sent+1;
@@ -1044,6 +1067,7 @@ final class LiveClient {
                             else slowProgressHeld++;
                         } else if (stale || elapsed>=REFRESH_MS) lastInputAck=0;
                         else {
+                            if (request.type == IDLE && f.type == ECHO) keyboardEcho(request,f,sentAt[slot]);
                             if (lastAccepted!=0 && inputStale(t)) {
                                 freshAfter=t;
                                 inputRevision++;

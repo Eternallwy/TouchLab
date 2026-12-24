@@ -866,6 +866,9 @@ public final class LiveClientTest {
         check(retries==11 && sent==305,"no burst or repeat at the 330 ms deadline");
         check(LiveClient.heldSwipeWake(155,154)==195,"new echo disarms the early repeat");
         check(LiveClient.heldSwipeWake(322,0)==330,"wake for cancellation before another send");
+        check(LiveClient.idleRetryMs(false,330)==45 && LiveClient.idleRetryMs(true,330)==25
+                && LiveClient.idleRetryMs(true,1999)==25 && LiveClient.idleRetryMs(true,2000)==45,
+                "accelerate only the bounded post-pause IDLE handshake");
     }
 
     // Hold a fixed position and discard the first eight ACTIVE repeats.

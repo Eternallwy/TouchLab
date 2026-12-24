@@ -211,22 +211,103 @@ func TestRelayControlSilence(t *testing.T) {
 				t.Fatalf("backup sends %v, want [%d 0]", count, expected)
 			}
 		}
-		send(0, 0)
-		send(40*time.Millisecond, 0)
-		send(60*time.Millisecond-time.Nanosecond, 0)
-		send(time.Nanosecond, 1)
+		send(0, 1)
+		send(70*time.Millisecond-time.Nanosecond, 1)
+		send(time.Nanosecond, 2)
+		send(30*time.Millisecond-time.Nanosecond, 2)
+		send(time.Nanosecond, 3)         // quiet control lane accelerates before probe expiry
 		pad.receivedControl(false, true) // mesh response
 		pad.receivedControl(true, false) // its duplicate over UDP
-		send(backupSpacing-time.Nanosecond, 1)
-		send(time.Nanosecond, 2)
+		send(backupSpacing-time.Nanosecond, 3)
+		send(time.Nanosecond, 4)
 		pad.receivedControl(true, true) // new primary response
-		send(40*time.Millisecond, 2)
-		send(controlQuiet, 2) // traffic gap starts a new interval
-		send(50*time.Millisecond, 2)
-		send(50*time.Millisecond, 3)
-		send(75*time.Millisecond, 4)
-		send(75*time.Millisecond, 5)
-		send(50*time.Millisecond, 5) // bounded burst expires at 300 ms
+		send(40*time.Millisecond, 4)
+		send(controlQuiet, 5) // traffic gap starts a new interval
+		send(50*time.Millisecond, 5)
+		send(50*time.Millisecond, 6)
+		send(75*time.Millisecond, 7)
+		send(75*time.Millisecond, 8)
+		send(50*time.Millisecond, 8) // accelerated burst expires at 300 ms
+	})
+}
+
+func TestHealthyRelayControlCopies(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pad, host := &udpRelay{role: mesh.Tablet}, &udpRelay{role: mesh.Host}
+		var requests, replies pathWindow
+		var outbound, inbound [][]byte
+		for _, r := range []*udpRelay{pad, host} {
+			r.ctx, r.cancel = context.WithCancel(t.Context())
+			defer r.close()
+			r.startBackup(0, func(p []byte) error {
+				if r.role == mesh.Tablet {
+					outbound = append(outbound, bytes.Clone(p))
+				} else {
+					inbound = append(inbound, bytes.Clone(p))
+				}
+				return nil
+			})
+			r.startBackup(1, func([]byte) error {
+				t.Error("healthy control protection copied video")
+				return nil
+			})
+		}
+		synctest.Wait()
+		for i := range 35 {
+			now := time.Now()
+			pad.lastProof = udpProof{sent: now, received: now}
+			host.lastProof = pad.lastProof
+			request := bytes.Repeat([]byte{byte(i)}, 68+20*(i%2))
+			reply := bytes.Repeat([]byte{byte(i + 1)}, 68)
+			pad.sentControl(now)
+			pad.offerBackup(mesh.Control, request)
+			pad.offerBackup(mesh.Video, reply)
+			synctest.Wait()
+			if requests.duplicate(request, true, now) {
+				t.Fatal("lost primary request")
+			}
+			host.receivedControl(true, true)
+			if len(outbound) != i/7+1 {
+				t.Fatalf("request %d: expected one current copy per 70 ms, got %d", i, len(outbound))
+			}
+			if i%7 == 0 {
+				mirrored := outbound[i/7]
+				if !bytes.Equal(request, mirrored) || !requests.duplicate(mirrored, false, now) {
+					t.Fatal("request replayed or delivered twice")
+				}
+				host.receivedControl(false, false)
+			}
+			host.offerBackup(mesh.Control, reply)
+			host.offerBackup(mesh.Video, make([]byte, mesh.MaxPacket))
+			synctest.Wait()
+			if len(inbound) != len(outbound) {
+				t.Fatalf("reply %d: one mirror per request, got %d", i, len(inbound))
+			}
+			if i%7 == 0 {
+				mirrored := inbound[i/7]
+				if !bytes.Equal(reply, mirrored) || replies.duplicate(mirrored, false, now) || !replies.duplicate(reply, true, now) {
+					t.Fatal("mesh-first reply was changed or delivered twice")
+				}
+				pad.receivedControl(false, true)
+				pad.receivedControl(true, false)
+			} else {
+				pad.receivedControl(true, true)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		if len(outbound) != 5 || len(inbound) != 5 {
+			t.Fatal("idle transport replayed a control message")
+		}
+		pad.direct.Store(true)
+		pad.receivedControl(false, true)
+		pad.sentControl(time.Now())
+		pad.offerBackup(mesh.Control, make([]byte, 68))
+		synctest.Wait()
+		if len(outbound) != 5 {
+			t.Fatal("healthy P2P got an extra control copy")
+		}
 	})
 }
 

@@ -22,9 +22,9 @@ struct ProductWire {
     struct Message: Decodable {
         let n: UInt64
         let t: String
-        let epoch, token, id, frame, tap, focus, seq: UInt32?
+        let epoch, token, id, frame, tap, focus, seq, resumeFocus: UInt32?
         let text, op: String?
-        let speed, held, manualKeyboard: Bool?
+        let speed, held, manualKeyboard, shortcuts: Bool?
         let keyboard: Keyboard?
     }
     private let outgoing: SymmetricKey
@@ -60,7 +60,7 @@ struct ProductWire {
               let plain = try? AES.GCM.open(box,using:incoming),
               let value = try? JSONDecoder().decode(Message.self,from:plain),
               value.n == received+1,
-              [value.epoch,value.token,value.id,value.frame,value.tap,value.focus,value.seq]
+              [value.epoch,value.token,value.id,value.frame,value.tap,value.focus,value.seq,value.resumeFocus]
                   .allSatisfy({ ($0 ?? 0) <= UInt32(Int32.max) }) else { return nil }
         received = value.n
         return value
@@ -106,7 +106,10 @@ struct ProductGate {
         if let held { fields["held"] = held }
         if live && ready {
             fields["keyboard"] = true
-            if manualKeyboard { fields["manualKeyboard"] = true }
+            if manualKeyboard {
+                fields["manualKeyboard"] = true
+                fields["shortcuts"] = true
+            }
         }
         return fields
     }

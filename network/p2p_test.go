@@ -3,6 +3,7 @@ package mesh
 import (
 	"net/netip"
 	"testing"
+	"time"
 
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/netcheck"
@@ -10,6 +11,74 @@ import (
 	"tailscale.com/util/clientmetric"
 	"tailscale.com/wgengine/router"
 )
+
+func TestAlternateMapping(t *testing.T) {
+	now := time.Unix(1000, 0)
+	first := netip.MustParseAddrPort("1.2.3.4:42001")
+	for _, raw := range []string{"1.2.3.4:42002", "5.6.7.8:42001"} {
+		second := netip.MustParseAddrPort(raw)
+		report := &netcheck.Report{Now: now, UDP: true, IPv4: true, GlobalV4: first,
+			GlobalV4Counters: map[netip.AddrPort]int{first: 1, second: 1}}
+		report.MappingVariesByDestIP.Set(true)
+		if v4, _ := report.GetGlobalAddrs(); len(v4) != 1 || v4[0] != first {
+			t.Fatal("recheck supplemental publication against the pinned netcheck policy")
+		}
+		var a alternateMapping
+		if a.observe(report, now) != second || a.observe(nil, now.Add(time.Second)) != second {
+			t.Fatal("failed to retain the other observed public mapping")
+		}
+		replacement := report.Clone()
+		replacement.Now = now.Add(time.Second)
+		delete(replacement.GlobalV4Counters, second)
+		replacement.GlobalV4Counters[netip.MustParseAddrPort("5.6.7.8:42003")] = 1
+		if a.observe(replacement, replacement.Now) != second {
+			t.Fatal("chasing a changing endpoint could trigger unbounded netchecks")
+		}
+		if a.observe(report, now.Add(alternateLifetime)).IsValid() {
+			t.Fatal("cached netcheck result renewed its own lifetime")
+		}
+		rebound := alternateMapping{bound: now}
+		if rebound.observe(report, now).IsValid() || rebound.observe(report, now.Add(time.Second)).IsValid() {
+			t.Fatal("pre-bind candidate was reused")
+		}
+		if rebound.observe(replacement, now).IsValid() {
+			t.Fatal("future report was accepted")
+		}
+	}
+}
+
+func TestAlternateMappingRejectsUnverifiedEndpoints(t *testing.T) {
+	now := time.Unix(1000, 0)
+	first := netip.MustParseAddrPort("1.2.3.4:42001")
+	second := netip.MustParseAddrPort("5.6.7.8:42002")
+	check := func(report *netcheck.Report) {
+		t.Helper()
+		var a alternateMapping
+		if a.observe(report, now).IsValid() {
+			t.Fatal("unexpected supplemental address")
+		}
+	}
+	report := &netcheck.Report{Now: now, UDP: true, IPv4: true, GlobalV4: first,
+		GlobalV4Counters: map[netip.AddrPort]int{first: 1, second: 1}}
+	check(report)
+	report.MappingVariesByDestIP.Set(true)
+	for _, raw := range []string{"127.0.0.1:4", "10.0.0.1:5", "100.64.0.2:6", "192.0.2.1:7",
+		"5.6.7.8:0", "[2606:4700:1234::123]:4000", "[::ffff:1.2.3.4]:4000"} {
+		ip := netip.MustParseAddrPort(raw)
+		r := report.Clone()
+		r.GlobalV4Counters = map[netip.AddrPort]int{first: 1, ip: 1}
+		check(r)
+		r.GlobalV4 = ip
+		check(r)
+	}
+	for _, count := range []int{-1, 0, 2} {
+		r := report.Clone()
+		r.GlobalV4Counters[second] = count
+		check(r)
+	}
+	delete(report.GlobalV4Counters, first)
+	check(report)
+}
 
 func TestScopedNativeIPv6(t *testing.T) {
 	ip := netip.MustParseAddr("2606:4700:1234::123")

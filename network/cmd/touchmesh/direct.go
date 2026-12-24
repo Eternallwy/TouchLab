@@ -12,6 +12,7 @@ type pathProber interface {
 	Probe(context.Context, mesh.Identity) (mesh.Path, error)
 	ProbeVideo(context.Context, mesh.Identity) (mesh.Path, error)
 	DirectHint(context.Context, mesh.Identity) bool
+	RefreshDiscovery() bool
 }
 
 // These are local discovery results, not paths taken by application packets.
@@ -63,6 +64,7 @@ const (
 	directWarmup    = 1500 * time.Millisecond
 	directSteady    = 2 * time.Second
 	directDiscovery = 4 * time.Second
+	secondWarmup    = 900 * time.Millisecond
 )
 
 // Only the first successful direct check is a candidate. Require another
@@ -70,9 +72,20 @@ const (
 // Once promoted, keep normal checks small and the alternate relay warm.
 func (r *udpRelay) checkDirect(ctx context.Context, n pathProber, p mesh.Identity, candidate bool) {
 	warmUntil := time.Now().Add(directWarmup)
+	// The first endpoints may still be propagating through Headscale when
+	// warmup ends. Give both sides one more bounded window on the same socket
+	// after the first backoff, without interrupting relay traffic.
+	refreshAfter := time.Now().Add(directDiscovery)
+	refreshed := false
 	retried := false
 	for ctx.Err() == nil {
 		active := r.direct.Load()
+		if !refreshed && !candidate && !active && !time.Now().Before(refreshAfter) {
+			refreshed = true
+			if n.RefreshDiscovery() {
+				warmUntil = time.Now().Add(secondWarmup)
+			}
+		}
 		check, cancel := context.WithTimeout(ctx, 650*time.Millisecond)
 		probe := n.Probe
 		if candidate {
@@ -86,6 +99,9 @@ func (r *udpRelay) checkDirect(ctx context.Context, n pathProber, p mesh.Identit
 		}
 		ok := !failed && path.Direct
 		promote := ok && (candidate || active)
+		if promote {
+			refreshed = true
+		}
 		r.mu.Lock()
 		r.routes.record(candidate, failed, path.Direct, active, promote)
 		if promote {

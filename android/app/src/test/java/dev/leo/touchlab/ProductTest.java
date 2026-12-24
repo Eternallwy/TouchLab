@@ -387,6 +387,62 @@ public final class ProductTest {
         assert !state.manualKeyboard() && !state.hasSource() && state.requestKeyboard() == 0;
     }
 
+    private static void keyboardRecovery() {
+        ControlTarget state = new ControlTarget();
+        ControlTarget.Screen a = new ControlTarget.Screen(1,"内建屏",3024,1964,0,0);
+        ControlTarget.Screen b = new ControlTarget.Screen(2,"外接屏",2560,1440,-2560,0);
+        assert state.offer(new ControlTarget.Screen[]{a,b},1,true);
+        int id = state.select(1);
+        assert state.target(id,1,2,true,true);
+        state.rendered(2,1);
+        assert state.frameToConfirm() == 1 && state.confirm(id,2,true,true,true,true);
+        state.tapped(19);
+        int old = state.requestKeyboard();
+        assert state.grant(2,0,old,51);
+        assert state.hold(id,1,2,true,true,true);
+        assert state.rememberKeyboard(old,51,0,1000,10);
+        assert !state.revokedBeforeHold(2,old,51);
+        assert !state.canResumeKeyboard(1100,12) && state.allocateEdit(51) == 0;
+        assert state.hold(id,1,2,true,true,false) && state.resumeInput(2,true,true);
+        assert !state.canResumeKeyboard(1200,11) && state.canResumeKeyboard(1200,12);
+        assert state.canResumeKeyboard(2399,12) && !state.canResumeKeyboard(2400,12);
+        assert state.previousKeyboard() == old && state.previousFocus() == 51 && state.lastScreenTap() == 19;
+        int next = state.requestKeyboard();
+        assert next > old && !state.canResumeKeyboard(1300,13);
+        assert !state.grant(2,0,old,51) && !state.grant(2,0,next,51);
+        assert state.grant(2,0,next,52) && !state.resumingKeyboard();
+        assert state.allocateEdit(51) == 0 && state.room(8);
+
+        // Local pause can precede the host hold. A prior unsolicited blur
+        // cancels recovery, while a blur during re-verification is expected.
+        state.pauseInput();
+        assert state.rememberKeyboard(next,52,0,3000,20);
+        assert state.revokedBeforeHold(2,next,52) && !state.revokedBeforeHold(2,old,51);
+        assert state.hold(id,1,2,true,true,true) && !state.revokedBeforeHold(2,next,52);
+        assert state.hold(id,1,2,true,true,false) && state.resumeInput(2,true,true);
+        state.blur(); // Touch or explicit dismissal.
+        assert !state.canResumeKeyboard(3500,22) && !state.resumingKeyboard();
+        int local = state.requestKeyboard();
+        assert state.grant(2,0,local,53);
+        state.pauseInput();
+        assert state.rememberKeyboard(local,53,0,4000,30);
+        assert state.resumeInput(2,true,true) && state.canResumeKeyboard(4300,32);
+        int resumed = state.requestKeyboard();
+        assert !state.revokedBeforeHold(2,local,53);
+        assert state.revoked(2,0,local,53) == ControlTarget.Revocation.STALE;
+        assert state.grant(2,0,resumed,54);
+        assert state.allocateEdit(54) == 1 && !state.room(8);
+        state.pauseInput();
+        assert !state.rememberKeyboard(resumed,54,1,5000,40);
+        assert state.resumeInput(2,true,true) && !state.canResumeKeyboard(5100,42);
+        int other = state.requestKeyboard();
+        assert state.grant(2,0,other,55);
+        state.pauseInput();
+        assert state.rememberKeyboard(other,55,0,6000,50);
+        state.select(2);
+        assert !state.resumingKeyboard() && !state.grant(2,0,other,55);
+    }
+
     private static void keyboardRetry() {
         long now = 1000, due = now + ImeCommit.ShowRetry.DELAY_MS;
         ImeCommit.ShowRetry unseen = new ImeCommit.ShowRetry(now);
@@ -433,6 +489,55 @@ public final class ProductTest {
         ImeCommit line = new ImeCommit(false,sink);
         line.enter(80,true);
         assert seen.toString().endsWith("dismiss");
+    }
+
+    private static void context() {
+        StringBuilder output = new StringBuilder();
+        ImeCommit editor = new ImeCommit(true,new ImeCommit.Sink() {
+            public void edit(String op,String text) {
+                if (op.equals("shortcut")) output.append('[').append(text).append(']');
+                else output.append(text == null ? "-" : text);
+            }
+            public void invalid() { output.append("!"); }
+            public void dismiss() { throw new AssertionError(); }
+        });
+        assert editor.update("北京",10).equals("北京");
+        assert editor.update("北京",11).equals("北京") && output.toString().equals("北京");
+        editor.begin();
+        assert editor.update("北京huan",12).equals("北京");
+        editor.end();
+        assert editor.update("北京欢迎",13).equals("北京欢迎");
+        assert output.toString().equals("北京欢迎");
+        editor.update("北京欢迎你",14);
+        editor.update("北京欢迎您",15);
+        assert output.toString().equals("北京欢迎你-您");
+        for (String cluster : new String[]{"🚀","e\u0301","🇨🇳","👨‍👩‍👧‍👦"}) {
+            assert ImeCommit.lastCluster("汉"+cluster) == 1;
+            editor.update("北京欢迎您"+cluster,20);
+            editor.update("北京欢迎您",21);
+            assert output.toString().endsWith(cluster+"-");
+        }
+        editor.update("北京欢迎您\u0000",30);
+        assert output.toString().endsWith("-!");
+        String longWord = new String(new char[100]).replace('\0','京');
+        String retained = editor.update(longWord,31);
+        assert retained.length() == 48 && editor.update(retained+"市",32).equals(retained+"市");
+        assert output.toString().endsWith(longWord+"市");
+        editor.update("替换超出队列长度",33);
+        assert output.toString().endsWith("市!"); // No partial deletion.
+        output.setLength(0);
+        editor.update("旧",40);
+        editor.begin();
+        editor.shortcut(ImeCommit.Shortcut.LOCATION);
+        editor.update("新",41);
+        assert output.toString().equals("旧[location]新");
+        output.setLength(0);
+        for (ImeCommit.Shortcut key : ImeCommit.Shortcut.values()) editor.shortcut(key);
+        assert output.toString().equals("[left][up][down][right][escape][tab][location][selectAll]"
+                +"[undo][redo][copy][paste][cut]");
+        editor.revoke();
+        editor.shortcut(ImeCommit.Shortcut.PASTE);
+        assert editor.update("拒绝",99).isEmpty() && output.toString().endsWith("[cut]");
     }
 
     private static void stream(Invite invite) throws Exception {
@@ -488,6 +593,18 @@ public final class ProductTest {
                 assert !client.canControl(5) && !client.acceptsDown(0);
                 client.target(5,true);
                 assert client.canControl(5);
+                long baseline = client.markKeyboardPause();
+                long response = 2;
+                for (int round=0; round<6 && client.keyboardHeartbeat()-baseline < 2; round++) {
+                    d.setLength(89);
+                    socket.receive(d);
+                    Frame idle = wire.open(d.getData(),d.getLength());
+                    assert idle.type == IDLE;
+                    byte[] echo = wire.seal(new Frame(ECHO,0,true,f.client,++response,idle.seq,0,0));
+                    socket.send(new DatagramPacket(echo,echo.length,d.getSocketAddress()));
+                    assert states.poll(1,TimeUnit.SECONDS) != null;
+                }
+                assert client.keyboardHeartbeat()-baseline == 2;
                 client.pointer(1,3,4,true,.5f,.5f,.5f,.5f);
                 assert client.lastTap() == 0;
                 client.motion(LiveClient.BEGIN,1,0);
@@ -542,13 +659,16 @@ public final class ProductTest {
         automaticSwipe();
         manualKeyboard();
         manualOnlyKeyboard();
+        keyboardRecovery();
         keyboardRetry();
         editor();
+        context();
         udp();
         helper();
         System.out.println("PASS   TLP1 选屏、渲染回执、会话加密、能力锁定、三指代次、组词、同屏停控、提前换代与未确认输入撤销");
         System.out.println("PASS   TLP1 切屏后自动放行三指、撤销三指后仍可点按和编辑、停控保护");
         System.out.println("PASS   TLP1 手动键盘能力协商、自动点按隔离、拒绝与迟到回执、换屏及停控撤销");
         System.out.println("PASS   TLP1 手动模式点按不弹键盘、同屏点按顺序、编辑确认后重开、换屏及停控清理");
+        System.out.println("PASS   TLP1 中文连续联想、字素退格、快捷键隔离、手动键盘两轮心跳续接与超时撤销");
     }
 }

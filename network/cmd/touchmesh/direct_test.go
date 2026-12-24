@@ -22,10 +22,60 @@ func (f testProber) ProbeVideo(ctx context.Context, peer mesh.Identity) (mesh.Pa
 }
 
 func (testProber) DirectHint(context.Context, mesh.Identity) bool { return false }
+func (testProber) RefreshDiscovery() bool                         { return false }
 
 type latePongProber struct{ testProber }
 
 func (latePongProber) DirectHint(context.Context, mesh.Identity) bool { return true }
+
+type refreshProber struct {
+	testProber
+	refreshes int
+	at        time.Time
+}
+
+func (p *refreshProber) RefreshDiscovery() bool {
+	p.refreshes++
+	p.at = time.Now()
+	return true
+}
+
+func TestSecondDiscoveryWindow(t *testing.T) {
+	for _, reachable := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			start := time.Now()
+			var p refreshProber
+			var small, large int
+			p.testProber = func(_ context.Context, _ mesh.Identity, video bool) (mesh.Path, error) {
+				// The new endpoint arrives in the middle of the second window.
+				if p.refreshes > 0 && time.Since(p.at) < secondWarmup {
+					if video {
+						large++
+					} else {
+						small++
+					}
+				}
+				if reachable && p.refreshes > 0 && time.Since(p.at) >= 2*directRetry {
+					return mesh.Path{Direct: true}, nil
+				}
+				return mesh.Path{Region: 999}, nil
+			}
+			r := new(udpRelay)
+			go r.checkDirect(ctx, &p, mesh.Identity{}, false)
+			time.Sleep(4 * directDiscovery)
+			stop()
+			synctest.Wait()
+			if p.refreshes != 1 || p.at.Sub(start) < directDiscovery || r.direct.Load() != reachable {
+				t.Fatal("failed to bound or use the single rediscovery window")
+			}
+			if reachable && (small != 3 || large != 1) || !reachable && (small != int(secondWarmup/directRetry) || large != 0) {
+				t.Fatalf("unexpected probes in second window: %d small, %d large", small, large)
+			}
+		})
+	}
+}
 
 func TestLatePongRechecksWithoutBypassingLargeProbe(t *testing.T) {
 	for _, direct := range []bool{false, true} {

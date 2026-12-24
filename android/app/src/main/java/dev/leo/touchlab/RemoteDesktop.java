@@ -45,7 +45,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     private View handle, banner, floating, keyBar;
     private RemoteEditor editor;
     private TextView editStatus;
-    private boolean multiline, imeSeen, imeVisible, manualOpening;
+    private boolean multiline, imeSeen, imeVisible, manualOpening, shortcuts;
     private int imeBottom, pan;
     private final int[] rect = new int[4];
     private final Rect hit = new Rect();
@@ -280,14 +280,17 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         boolean revoked = target.swipe() && !swipe;
         boolean keyboard = Boolean.TRUE.equals(obj.opt("keyboard"));
         boolean manualInput = keyboard && Boolean.TRUE.equals(obj.opt("manualKeyboard"));
+        boolean extended = manualInput && Boolean.TRUE.equals(obj.opt("shortcuts"));
+        boolean lostExtension = shortcuts && !extended;
         boolean modeChanged = manualInput != target.manualKeyboard();
         boolean keyboardChanged = keyboard != target.keyboardSupported();
         if (!target.confirm(id,epoch,live,swipe,keyboard,manualInput) || target.held()) return;
+        shortcuts = extended;
         client.target(target.live() ? target.epoch() : 0,target.swipe());
         if (update) {
             if (revoked && link.motion.engine.active() && link.motion.engine.peak >= GestureEngine.SWIPE_FINGERS)
                 touch.interrupt("三指切换已暂停");
-            if ((modeChanged && target.hasSource()) || (!keyboard && target.keyboard() > 0)) blur(false);
+            if (modeChanged || lostExtension || (!keyboard && target.keyboard() > 0)) blur(false);
             else if (sheet == Sheet.GESTURES || (tools && keyboardChanged)) paint();
             return;
         }
@@ -302,12 +305,13 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     }
 
     private void stopInput() {
+        shortcuts = false;
         pauseHint.clear();
         editorInterrupted = gestureInterrupted = false;
         editorRevokedUntil = 0;
         client.target(0,false);
         touch.interrupt("屏幕或控制权限改变");
-        if (target.keyboard() > 0) sendBlur(0,target.keyboard(),target.focus());
+        if (target.keyboard() > 0 || target.resumingKeyboard()) cancelEditor();
         hideEditor(false);
         target.blur();
         editAt = 0;
@@ -323,7 +327,13 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         pauseHint.begin(time,editorInterrupted || gestureInterrupted || unconfirmedAction);
         inputPauses++;
         touch.interrupt("控制已暂停，请重新落指");
-        sendBlur(tap,keyboard,focus);
+        if (shortcuts && editor != null && !unconfirmedAction && sheet == Sheet.NONE
+                && host.liveReady() && video.valid(target.epoch())
+                && target.rememberKeyboard(keyboard,focus,pending,time,client.markKeyboardPause())) {
+            // Remove the old InputConnection and composition immediately. The
+            // host may retain its identity only for a short same-field check.
+            tools = true;
+        } else sendBlur(tap,keyboard,focus);
         editAt = 0;
         hideEditor(false);
         // Avoid removing local controls under a finger during a quiet gap.
@@ -391,6 +401,10 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
             } else resume();
             return;
         }
+        if (target.resumingKeyboard() && (!video.valid(target.epoch()) || target.resumeExpired(now()))) {
+            blur(false);
+            editorInterrupted = true;
+        }
         if (!target.ready() || !target.live() || target.held()) return;
         int epoch = target.epoch();
         long revision = client.inputRevision();
@@ -410,9 +424,15 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
             else quietResumes++;
         }
         if (target.active() && (client.takeUnknownRelease() || unconfirmedAction)) {
+            if (target.resumingKeyboard()) blur(false);
             unconfirmedAction = false;
             editorInterrupted = gestureInterrupted = false;
             notice(UNCERTAIN);
+        } else if (target.resumingKeyboard()) {
+            if (target.canResumeKeyboard(now(),client.keyboardHeartbeat()) && touchAllowed()) {
+                editorInterrupted = gestureInterrupted = false;
+                requestKeyboard(target.previousFocus());
+            }
         } else if (target.active() && (editorInterrupted || gestureInterrupted)) {
             if (editorInterrupted) notice(target.manualKeyboard() ? "控制已恢复，请重新打开键盘"
                     : "控制已恢复，请重新点按 Mac 输入框");
@@ -461,12 +481,13 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
         // This overlay sees DOWN before the video surface, including taps on
         // local tools and screen edges. Don't rebuild tools under that finger.
-        if (event.getActionMasked() == MotionEvent.ACTION_DOWN && target.keyboard() != 0
-                && (target.focus() == 0 || target.keyboardAfterEdits())) {
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN && (target.resumingKeyboard()
+                || (target.keyboard() != 0 && (target.focus() == 0 || target.keyboardAfterEdits())))) {
             if (target.keyboardAfterEdits()) target.cancelKeyboardWait();
             else {
-                sendBlur(0,target.keyboard(),0);
+                cancelEditor();
                 target.blur();
+                editorInterrupted = false;
             }
             boolean consumed = super.dispatchTouchEvent(event);
             if (banner != null && banner.getTag() == target) {
@@ -551,40 +572,56 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
             blur(false);
         }
         if (!target.canRequestKeyboard()) return;
+        requestKeyboard(0);
+    }
+
+    private void requestKeyboard(int resumeFocus) {
         int seq = target.requestKeyboard();
         if (seq == 0) {
             notice("正在确认刚才的点按…");
             return;
         }
         requestedAt = now();
-        boolean sent = target.manualKeyboard()
-                ? stream.send("keyboard","id",target.request(),"token",target.visible(),"epoch",target.epoch(),
-                        "seq",seq,"tap",target.lastScreenTap())
-                : stream.send("keyboard","id",target.request(),"token",target.visible(),"epoch",target.epoch(),"seq",seq);
+        boolean sent;
+        if (resumeFocus > 0) sent = stream.send("keyboard","id",target.request(),"token",target.visible(),
+                "epoch",target.epoch(),"seq",seq,"tap",target.lastScreenTap(),"resumeFocus",resumeFocus);
+        else if (target.manualKeyboard()) sent = stream.send("keyboard","id",target.request(),"token",target.visible(),
+                "epoch",target.epoch(),"seq",seq,"tap",target.lastScreenTap());
+        else sent = stream.send("keyboard","id",target.request(),"token",target.visible(),"epoch",target.epoch(),"seq",seq);
         if (sent) {
-            keyboardRequests++;
-            notice("正在确认 Mac 输入位置…");
+            if (resumeFocus == 0) keyboardRequests++;
+            notice(resumeFocus > 0 ? "正在恢复键盘…" : "正在确认 Mac 输入位置…");
             banner.setTag(target);
         } else target.blur();
     }
 
     private void focusReply(JSONObject obj,boolean grant) throws JSONException {
+        if (target.resumeExpired(now())) {
+            blur(false);
+            notice("键盘恢复超时，请重新打开键盘");
+            return;
+        }
         if (expireFocus(now())) return; // The reply may overtake the next UI poll.
         // A manual reply must echo a positive integer and tap=0. A tap
         // reply must omit keyboard, even when the two counters coincide.
         boolean manualReply = obj.has("keyboard");
-        if (manualReply != (target.keyboard() > 0)) return;
+        if (manualReply != (target.keyboard() > 0 || target.resumingKeyboard())) return;
         try {
             int seq = manualReply ? integer(obj,"keyboard") : 0;
             int epoch = integer(obj,"epoch"), tap = integer(obj,"tap"), focus = integer(obj,"focus");
+            if (!grant && tap == 0 && target.revokedBeforeHold(epoch,seq,focus)) {
+                blur(false);
+                return;
+            }
             if (seq != target.keyboard() || epoch != target.epoch() || tap != target.tap()) return;
+            boolean resuming = target.resumingKeyboard();
             if (grant) {
                 if (!touchAllowed() || !target.currentSource(client.lastTap()) || target.focus() != 0 || focus == 0)
                     return;
                 readEditor(obj);
                 if (!target.grant(epoch,tap,seq,focus)) return;
                 grants++;
-                showEditor(manualReply);
+                showEditor(manualReply && !resuming);
                 return;
             }
             ControlTarget.Revocation result = target.revoked(epoch,tap,seq,focus);
@@ -598,7 +635,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
                 rejected++;
                 notice(UNCERTAIN);
             } else if (result == ControlTarget.Revocation.DENIED) {
-                notice("请点按当前屏幕的输入位置，再打开键盘");
+                notice(resuming ? "输入位置已改变，请重新打开键盘" : "请点按当前屏幕的输入位置，再打开键盘");
             } else if (typing) notice(target.manualKeyboard() ? "输入已取消，请确认输入位置后重新打开键盘"
                     : "输入已取消，请重新点按输入框");
         } catch (JSONException malformed) {
@@ -625,9 +662,15 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         else if (tap > 0) stream.send("blur","epoch",target.epoch(),"tap",tap,"focus",focus);
     }
 
+    private void cancelEditor() {
+        if (target.resumingKeyboard() && target.keyboard() == 0)
+            sendBlur(0,target.previousKeyboard(),target.previousFocus());
+        else sendBlur(target.tap(),target.keyboard(),target.focus());
+    }
+
     private void blur(boolean holdPan) {
-        if (!target.hasSource() && editor == null) return;
-        sendBlur(target.tap(),target.keyboard(),target.focus());
+        if (!target.hasSource() && !target.resumingKeyboard() && editor == null) return;
+        cancelEditor();
         target.blur();
         editAt = 0;
         hideEditor(holdPan);
@@ -636,6 +679,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
 
     private void edit(int epoch,int focus,String operation,String text) {
         if (editor == null || !target.matches(epoch,focus)) return;
+        if (operation.equals("shortcut") && (!target.manualKeyboard() || !shortcuts)) return;
         if (!touchAllowed()) {
             rejected++;
             editorInterrupted = true;
@@ -662,7 +706,9 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         manualOpening = fromKeyboard;
         tools = false;
         imeSeen = false;
-        editor = new RemoteEditor(host,multiline,new ImeCommit.Sink() {
+        boolean extended = target.manualKeyboard() && shortcuts;
+        editor = new RemoteEditor(host,multiline,extended,new ImeCommit.Sink() {
+            @Override public boolean room(int count) { return target.matches(epoch,focus) && target.room(count); }
             @Override public void edit(String operation,String text) {
                 RemoteDesktop.this.edit(epoch,focus,operation,text);
             }
@@ -678,15 +724,36 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         editStatus.setMinWidth(ui.dp(110));
         ui.leading(editStatus,R.drawable.ic_keyboard,20,ACCENT);
         bar.addView(editStatus);
-        editor.setPadding(ui.dp(20),0,0,0);
-        ui.fill(bar,editor);
+        RemoteEditor current = editor;
+        if (extended) {
+            // Keep the private IME context off the visible action strip.
+            ui.place(bar,current,1,1,0);
+            HorizontalScrollView scroll = new HorizontalScrollView(host);
+            scroll.setHorizontalScrollBarEnabled(false);
+            scroll.setHorizontalFadingEdgeEnabled(true);
+            scroll.setFadingEdgeLength(ui.dp(12));
+            LinearLayout keys = ui.stack(true);
+            for (ImeCommit.Shortcut key : ImeCommit.Shortcut.values()) {
+                TextView button = ui.action(key.label,0,INK,() -> {
+                    if (editor == current && shortcuts && target.matches(epoch,focus) && touchAllowed())
+                        current.shortcut(key);
+                });
+                button.setContentDescription(key.description);
+                keys.addView(button);
+            }
+            scroll.addView(keys,AUTO,ui.dp(48));
+            ui.fill(bar,scroll);
+            editStatus.setOnClickListener(v -> current.show(() -> editor == current && touchAllowed()));
+        } else {
+            editor.setPadding(ui.dp(20),0,0,0);
+            ui.fill(bar,editor);
+        }
         bar.addView(ui.action("收起",R.drawable.ic_down,INK,this::dismissEditor));
         keyBar = bar;
         ui.add(this,bar,FILL,52,Gravity.BOTTOM,0,0);
         paint();
         positionEditor();
         requestApplyInsets();
-        RemoteEditor current = editor;
         current.show(() -> editor == current && link.desktop == this
                 && target.matches(epoch,focus) && target.currentSource(client.lastTap()) && touchAllowed());
     }
@@ -754,6 +821,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
 
     void back() {
         if (editor != null) { dismissEditor(); return; }
+        if (target.resumingKeyboard()) { blur(false); editorInterrupted = false; return; }
         if (sheet != Sheet.NONE && sheet != Sheet.SELECT) {
             sheet = target.desired() == 0 && target.count() > 0 ? Sheet.SELECT : Sheet.NONE;
             paint();
@@ -818,7 +886,8 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
             default: break;
         }
         if (target.inputPaused() && pauseHint.visible()) {
-            String onResume = target.manualKeyboard() ? "控制已暂停，恢复后请重新打开键盘" : "控制已暂停，恢复后请重新点按输入框";
+            String onResume = target.resumingKeyboard() ? "控制已暂停，正在恢复键盘…"
+                    : target.manualKeyboard() ? "控制已暂停，恢复后请重新打开键盘" : "控制已暂停，恢复后请重新点按输入框";
             String message = unconfirmedAction ? UNCERTAIN : editorInterrupted ? onResume
                     : gestureInterrupted ? "控制已暂停，恢复后请重新落指" : "控制已暂停，正在等待网络恢复";
             TextView label = ui.label(message,15,INK,false);
@@ -1041,11 +1110,12 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         ui.place(box,ui.label("从画面中间起手，避免触发系统边缘手势。",14,MUTED,false),AUTO,AUTO,16);
     }
 
-    private void showRoute(TextView label,MeshSession mesh) {
-        String latest = mesh.stats().receivedRoute();
+    private void showPicture(TextView label,MeshSession mesh) {
+        String latest = video.pictureSummary();
+        if (mesh != null) latest += "\n" + mesh.stats().receivedRoute();
         if (!latest.contentEquals(label.getText())) label.setText(latest);
         label.postDelayed(() -> {
-            if (!closed && label.isAttachedToWindow() && link.mesh() == mesh) showRoute(label,mesh);
+            if (!closed && label.isAttachedToWindow() && link.mesh() == mesh) showPicture(label,mesh);
         },1000);
     }
 
@@ -1053,12 +1123,9 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         LinearLayout box = modal(500,0x98070b11);
         ui.header(box,"画质偏好",this::back);
         ui.place(box,ui.label("本次连接生效",14,MUTED,false),AUTO,AUTO,4);
-        MeshSession mesh = link.mesh();
-        if (mesh != null) {
-            TextView route = ui.label("",14,MUTED,false);
-            ui.place(box,route,AUTO,AUTO,4);
-            showRoute(route,mesh);
-        }
+        TextView summary = ui.label("",14,MUTED,false);
+        ui.place(box,summary,AUTO,AUTO,4);
+        showPicture(summary,link.mesh());
         for (int i=0; i<2; i++) {
             boolean fast = i==1;
             ui.line(box);

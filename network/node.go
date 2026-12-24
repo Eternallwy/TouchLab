@@ -34,6 +34,7 @@ type Identity struct {
 type Node struct {
 	server   *tsnet.Server
 	stun     bool
+	dualSTUN bool
 	native6  bool
 	self     Identity
 	region   tailcfg.DERPRegionID
@@ -151,6 +152,8 @@ func join(ctx context.Context, control, dir, name, auth string, relay Endpoint, 
 	}
 	n.stun = relay.Auto443 && len(dm.Regions[n.region].Nodes) > 1
 	n.native6 = relay.Auto443 && relay.ServerName == "udp"
+	// pinnedRegion verified one relay and two distinct permitted STUN targets.
+	n.dualSTUN = n.native6 && len(dm.Regions[n.region].Nodes) == 3
 	ok = true
 	return n, nil
 }

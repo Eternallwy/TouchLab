@@ -42,6 +42,38 @@ final class VideoPresentation {
         return true;
     }
 
+    // Decoder submissions are cumulative across screens. The codec render
+    // receipt passed to LiveVideo confirms only the first frame of a target.
+    static final class SubmissionRate {
+        private int token, frames, fps = -1;
+        private long sampledAt;
+
+        void start(int generation,int submitted,long now) {
+            token = generation;
+            frames = submitted;
+            sampledAt = now;
+            fps = -1;
+        }
+
+        boolean changed(int submitted) { return submitted != frames; }
+
+        int sample(int generation,int submitted,long now) {
+            if (generation != token) return 0;
+            long elapsed = now - sampledAt;
+            if (elapsed < 1000) return 0;
+            fps = submitted < frames ? -1 : Math.round((submitted - frames) * 1000f / elapsed);
+            frames = submitted;
+            sampledAt = now;
+            return Math.max(0,fps);
+        }
+
+        String summary(int generation,int width,int height,long now) {
+            if (generation != token || width <= 0 || height <= 0) return "等待画面";
+            boolean fresh = fps >= 0 && now >= sampledAt && now - sampledAt < 2000;
+            return "图像 "+width+"×"+height+" · 送显 "+(fresh ? fps+" 帧/秒" : "采样中");
+        }
+    }
+
     static int[] fit(int sourceWidth, int sourceHeight, int viewWidth, int viewHeight) {
         double scale = Math.min((double)viewWidth/sourceWidth,(double)viewHeight/sourceHeight);
         return new int[] { Math.max(1,(int)Math.round(scale*sourceWidth)),

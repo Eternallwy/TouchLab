@@ -1,7 +1,9 @@
 package mesh
 
 import (
+	"context"
 	"net/netip"
+	"slices"
 	"time"
 
 	"tailscale.com/types/views"
@@ -51,11 +53,14 @@ func (p nativePorts) endpoint(ip netip.Addr) netip.AddrPort {
 	return netip.AddrPortFrom(ip, p.current)
 }
 
-// AdvertiseIPv6 runs before peer synchronization. The two native UDP sockets
-// can have different ephemeral ports. netmon-derived local endpoints would
-// use the IPv4 port for both, so advertise only the socket-confirmed pair.
-func (n *Node) AdvertiseIPv6(lookup func() netip.Addr) func() {
-	if !n.native6 || !GlobalIPv6(lookup()) {
+// AdvertiseCandidates owns the whole static endpoint list. The two native
+// UDP sockets can have different ephemeral ports, so never mix families.
+func (n *Node) AdvertiseCandidates(lookup func() netip.Addr) func() {
+	if !n.native6 {
+		return func() {}
+	}
+	useIPv6 := GlobalIPv6(lookup())
+	if !useIPv6 && !n.dualSTUN {
 		return func() {}
 	}
 	sys := n.server.Sys()
@@ -65,10 +70,13 @@ func (n *Node) AdvertiseIPv6(lookup func() netip.Addr) func() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		tick := time.NewTicker(10 * time.Second)
+		tick := time.NewTicker(time.Second)
 		defer tick.Stop()
 		var ports nativePorts
-		var previous netip.AddrPort
+		var v6 netip.AddrPort
+		var nextLookup time.Time
+		var previous []netip.AddrPort
+		alternate := alternateMapping{bound: time.Now()}
 		for {
 			select {
 			case <-sub.Done():
@@ -77,23 +85,36 @@ func (n *Node) AdvertiseIPv6(lookup func() netip.Addr) func() {
 				if !ports.update(ev) {
 					continue
 				}
+				// Never carry evidence across socket rebinds, even on port reuse.
+				alternate = alternateMapping{bound: time.Now()}
+				nextLookup = time.Time{}
 			case <-tick.C:
 			}
-			candidate := ports.endpoint(lookup())
-			if candidate == previous {
-				continue
+			now := time.Now()
+			if useIPv6 && !now.Before(nextLookup) {
+				v6 = ports.endpoint(lookup())
+				nextLookup = now.Add(10 * time.Second)
 			}
 			var endpoints []netip.AddrPort
-			if candidate.IsValid() {
-				endpoints = append(endpoints, candidate)
+			if v6.IsValid() {
+				endpoints = append(endpoints, v6)
 			}
-			ms.SetStaticEndpoints(views.SliceOf(endpoints))
-			previous = candidate
+			if n.dualSTUN {
+				if ap := alternate.observe(ms.GetLastNetcheckReport(context.Background()), now); ap.IsValid() {
+					endpoints = append(endpoints, ap)
+				}
+			}
+			if !slices.Equal(endpoints, previous) {
+				ms.SetStaticEndpoints(views.SliceOf(endpoints))
+				previous = endpoints
+			}
 		}
 	}()
 	// Subscribe after registration, then ask tsnet to rebind its existing
 	// sockets with keepCurrentPort. Do not open another listener or port map.
 	// SetStaticEndpoints also refreshes STUN on each candidate change.
-	ms.Rebind()
+	if useIPv6 {
+		ms.Rebind()
+	}
 	return func() { client.Close(); <-done }
 }

@@ -82,8 +82,8 @@ final class LiveVideo extends FrameLayout implements VideoClient.Listener, Surfa
     // Only the UI thread reads or writes this presentation state.
     String notice = "等待 Mac 共享画面";
     int fps;
-    private int videoWidth, videoHeight, previousFrames;
-    private long previousTime;
+    private int videoWidth, videoHeight;
+    private final VideoPresentation.SubmissionRate submissionRate = new VideoPresentation.SubmissionRate();
     private volatile int rateHint;
     private final Rect visible = new Rect();
     private final Runnable refreshRate = this::sampleRate;
@@ -177,7 +177,7 @@ final class LiveVideo extends FrameLayout implements VideoClient.Listener, Surfa
     private void samplePulse(long frameNs) {
         if (mode()!=VideoPresentation.Mode.PICTURE || !aligned()) return;
         decoder.refreshPulse(frameNs,reportViewport());
-        boolean moving = decoder.submitted()!=previousFrames || fps>0;
+        boolean moving = submissionRate.changed(decoder.submitted()) || fps>0;
         if (decoder.steady() || moving) {
             // Keep the phase valid for the first short swipe after a static
             // desktop. There is no video submission on an idle pulse.
@@ -186,15 +186,23 @@ final class LiveVideo extends FrameLayout implements VideoClient.Listener, Surfa
         }
     }
 
+    synchronized String pictureSummary() {
+        if (!valid(epoch) || submittedToken != presentation.token()) return "等待画面";
+        return submissionRate.summary(submittedToken,videoWidth,videoHeight,SystemClock.uptimeMillis());
+    }
+
+    private void startRate(int token) {
+        fps = 0;
+        submissionRate.start(token,decoder.submitted(),SystemClock.uptimeMillis());
+        ui.removeCallbacks(refreshRate);
+        ui.postDelayed(refreshRate,1000);
+    }
+
     private void sampleRate() {
         if (mode()!=VideoPresentation.Mode.PICTURE) return;
         reportViewport();
-        long now = SystemClock.uptimeMillis();
-        int outputs = decoder.submitted();
-        fps = Math.round((outputs-previousFrames)*1000f/Math.max(1,now-previousTime));
+        fps = submissionRate.sample(presentation.token(),decoder.submitted(),SystemClock.uptimeMillis());
         if (fps>0) updatePulse();
-        previousTime = now;
-        previousFrames = outputs;
         touch.invalidate();
         ui.postDelayed(refreshRate,1000);
     }
@@ -329,6 +337,7 @@ final class LiveVideo extends FrameLayout implements VideoClient.Listener, Surfa
         super.onSizeChanged(w,h,oldW,oldH);
         if (!closed && oldW>0 && oldH>0 && w>0 && h>0 && (w!=oldW || h!=oldH)) {
             resizes++;
+            if (mode()==VideoPresentation.Mode.PICTURE) startRate(presentation.token());
             touch.interrupt("屏幕尺寸改变");
             if (desktop != null) desktop.viewportChanged();
             // A stationary desktop may send no new frame after a surface resize.
@@ -436,12 +445,9 @@ final class LiveVideo extends FrameLayout implements VideoClient.Listener, Surfa
                 screen.requestLayout();
             }
             if (product) confirmPicture();
-            previousTime = SystemClock.uptimeMillis();
-            previousFrames = decoder.submitted();
+            startRate(token);
             updateRateHint();
             updatePulse();
-            ui.removeCallbacks(refreshRate);
-            ui.postDelayed(refreshRate,1000);
             touch.invalidate();
         });
     }

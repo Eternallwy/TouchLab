@@ -83,6 +83,7 @@ final class VideoDecoder extends Thread {
         return selected;
     }
     private int active = -1, width, height, lastInputFrame;
+    private long lastInputPts;
     private int outputWidth, outputHeight, decodedWidth, decodedHeight;
     private boolean presented, decodeOrder, disableDecodeOrder;
 
@@ -151,10 +152,10 @@ final class VideoDecoder extends Thread {
                 try {
                     // In a UDP burst, release ready output before asking the
                     // codec for another input buffer. Never wait for output here.
-                    if (drainFirst && current() && window.pending()) drain(0);
+                    if (drainFirst && current() && window.pending()) drain(0,true);
                     if (frame!=null && current()) feed(frame,target);
                     if (window.pending() && current()) {
-                        drain(frame==null ? 3000 : 0);
+                        drain(frame==null ? 3000 : 0,false);
                         if (frame==null && needsRefresh()) view.requestStill(active,lastInputFrame);
                     }
                 } catch (IOException | RuntimeException failure) {
@@ -318,7 +319,7 @@ final class VideoDecoder extends Thread {
         int index;
         while (window.full() || (index=codec.dequeueInputBuffer(1000))<0) {
             if (!current()) return;
-            if (window.pending()) drain(1000);
+            if (window.pending()) drain(1000,true);
             // A single solicited IDR may be waiting behind the held tail. It
             // must not manufacture a stall while the desktop is otherwise idle.
             if (optional) {
@@ -346,6 +347,7 @@ final class VideoDecoder extends Thread {
         codec.queueInputBuffer(index,0,length,frame.arrivedUs,frame.key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
         window.queued(frame.arrivedUs,nowUs(),frame.key,slot);
         lastInputFrame = frame.number;
+        lastInputPts = frame.arrivedUs;
     }
 
     // A decoder can report padded storage dimensions. Its inclusive crop
@@ -360,7 +362,9 @@ final class VideoDecoder extends Thread {
         return full;
     }
 
-    private void drain(long waitUs) {
+    private void drain(long waitUs, boolean feeding) {
+        // An input already polled by the worker is absent from both queues.
+        int inHand = feeding ? 1 : 0;
         int newest = -1, discarded = 0;
         long timestamp = 0;
         while (current()) {
@@ -388,7 +392,7 @@ final class VideoDecoder extends Thread {
             // Retain latest-only catch-up for a backlog or a late output.
             if ((relay443 || periodUs>0 && periodUs<=11_111) && policy==Policy.STEADY && timedRelease && discarded==0
                     && window.pendingCount()<=2 && nowUs()-timestamp<20_000) {
-                synchronized (this) { if (queue.size()+window.pendingCount()<=2) break; }
+                synchronized (this) { if (inHand+queue.size()+window.pendingCount()<=2) break; }
             }
         }
         if (newest<0) return;
@@ -399,7 +403,7 @@ final class VideoDecoder extends Thread {
         boolean closeTarget = false, previousPending = false;
         long reservedUs = 0;
         if (steadyRelay) synchronized (this) {
-            behind = discarded>0 ? 2 : queue.size()+window.pendingCount();
+            behind = discarded>0 ? 2 : inHand+queue.size()+window.pendingCount();
         }
         // Serialize only the final render decision with epoch changes. Normal input
         // and gesture traffic never wait for a MediaCodec call on this gate.
@@ -437,7 +441,8 @@ final class VideoDecoder extends Thread {
         }
         long now = nowUs();
         synchronized (this) {
-            if (current()) queue.submitted(timestamp,now);
+            if (current()) queue.submitted(timestamp,now,
+                    !window.pending() && timestamp==lastInputPts ? lastInputFrame : 0);
             skipped += discarded;
             outputs++;
             decodedWidth = outputWidth;
@@ -487,6 +492,7 @@ final class VideoDecoder extends Thread {
                 + " 帧，跳过旧输出 " + skipped + " 帧，解码异常 " + errors + " 次。\n"
                 + "短时突发额外接收 " + queue.burstFrames + " 帧，解码队列溢出 " + queue.overflows + " 次。\n"
                 + (relay443 ? "443 解码 · 第七帧起接收 " + queue.relayExtra + " 帧，队列峰值 " + queue.peak + " 帧。\n" : "")
+                + (relay443 ? "443 解码 · 排空后突发额外接收 " + queue.idleExpanded + " 帧。\n" : "")
                 + (relay443 ? "443 解码恢复 · 短时衔接 "+queue.bridged+" 帧，等待超限 "+queue.waitOverflows
                         +" 次，容量超限 "+queue.capacityOverflows+" 次。\n" : "")
                 + (relay443 ? "443 解码突发 · 扩容接收 "+queue.expanded+" 帧，溢出时最多 "+queue.overflowBytes

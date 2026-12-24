@@ -42,6 +42,7 @@ class TrialTest(unittest.TestCase):
                  "focus-missing", "focus-process", "focus-geometry",
                  "focus-no-window", "focus-no-match", "focus-unsupported", "focus-invalid", "focus-expired",
                  "session-keyboard-request", "session-keyboard-granted",
+                 "session-keyboard-resume", "session-keyboard-restored",
                  "mac-p2p 0 0 12 0 2 2",
                  "parallel 40 2 0 7 12 60", "train 50 9 2 46 50782 3",
                  "burst 9 314123 1 2 5678 5", "split 3 12800 92000 140000 380000 620000",

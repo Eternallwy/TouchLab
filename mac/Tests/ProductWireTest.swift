@@ -30,7 +30,12 @@ struct ProductWireTest {
         precondition(!gate.unlock(epoch:2,sent:true,recent:false))
         precondition(gate.unlock(epoch:2,sent:true,recent:true))
         let released = gate.state(live:true,swipe:true)
-        precondition(released["manualKeyboard"] == nil)
+        precondition(released["manualKeyboard"] == nil && released["shortcuts"] == nil)
+        let manual = gate.state(live:true,swipe:true,manualKeyboard:true)
+        precondition(pad.open(mac.seal("control",manual)!)?.shortcuts == true)
+        precondition(gate.state(live:false,swipe:true,manualKeyboard:true)["shortcuts"] == nil)
+        let resume = pad.seal("keyboard",["tap":7,"seq":2,"resumeFocus":5])!
+        precondition(mac.open(resume)?.resumeFocus == 5 && mac.open(resume) == nil)
         precondition(gate.state(live:true,swipe:true,manualKeyboard:true)["manualKeyboard"] as? Bool == true)
         precondition(gate.state(live:false,swipe:true,manualKeyboard:true)["manualKeyboard"] == nil)
         precondition(pad.open(mac.seal("control",released)!)?.keyboard == .capability(true))

@@ -61,10 +61,46 @@ final class ProductDeviceTest {
             if (fresh.finishComposingText() || fresh.commitText("x",1) || editor.length()!=0
                     || !"北京🚀backspacenewline".contentEquals(output)) return false;
             events.append("PAD_LOCAL revoked=ok\n");
-            return true;
+            return extendedEditor(host,events);
         } catch (RuntimeException failure) {
             events.append("PAD_LOCAL failed=").append(failure.getClass().getSimpleName()).append('\n');
             return false;
+        } finally { editor.revoke(); }
+    }
+
+    private static boolean extendedEditor(MainActivity host,StringBuilder events) {
+        StringBuilder output = new StringBuilder();
+        RemoteEditor editor = new RemoteEditor(host,false,true,new ImeCommit.Sink() {
+            @Override public void edit(String op,String text) { output.append(text == null ? op : text); }
+            @Override public void dismiss() { output.append("dismiss"); }
+            @Override public void invalid() { output.append("invalid"); }
+        });
+        try {
+            editor.setShowSoftInputOnFocus(false);
+            host.setContentView(editor);
+            if (!editor.requestFocus() || !editor.hasWindowFocus()) return false;
+            InputConnection ic = editor.onCreateInputConnection(new EditorInfo());
+            if (ic == null || !ic.commitText("北京",1) || !"北京".contentEquals(ic.getTextBeforeCursor(8,0)))
+                return false;
+            if (!ic.setComposingText("huany",1) || !ic.deleteSurroundingText(1,0)
+                    || !"北京huan".contentEquals(editor.getText()) || !"北京".contentEquals(output)) return false;
+            if (!ic.commitText("欢迎",1) || !ic.commitText("你",1) || !ic.finishComposingText()
+                    || !"北京欢迎你".contentEquals(output) || !"北京欢迎你".contentEquals(editor.getText())) return false;
+            if (!ic.deleteSurroundingText(1,0)
+                    || !ic.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN,KeyEvent.KEYCODE_DEL))
+                    || !"北京欢迎你backspace".contentEquals(output) || !"北京欢迎".contentEquals(editor.getText()))
+                return false;
+            if (!ic.setComposingText("draft",1)) return false;
+            editor.shortcut(ImeCommit.Shortcut.LOCATION);
+            if (ic.finishComposingText() || ic.commitText("stale",1) || editor.length()!=0
+                    || !"北京欢迎你backspacelocation".contentEquals(output)) return false;
+            InputConnection fresh = editor.onCreateInputConnection(new EditorInfo());
+            if (fresh == null || !fresh.commitText("新",1) || !"新".contentEquals(editor.getText())) return false;
+            editor.revoke();
+            if (editor.length()!=0 || fresh.commitText("stale",1)
+                    || !"北京欢迎你backspacelocation新".contentEquals(output)) return false;
+            events.append("PAD_LOCAL context=ok\n");
+            return true;
         } finally { editor.revoke(); }
     }
 }

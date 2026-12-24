@@ -105,7 +105,7 @@ struct ProductLoop {
             if msg.t == "keyboard" {
                 guard msg.tap == 0, let id = msg.id, let token = msg.token, let seq = msg.seq,
                       gate.acceptKeyboard(id:id,token:token,epoch:epoch,seq:seq) else { return false }
-                if revoked && seq == 2 {
+                if revoked && seq == 2 && msg.resumeFocus == 23 {
                     return lan.send(cipher.seal("blur",["epoch":gate.epoch,"tap":0,"keyboard":seq,"focus":0])!)
                 }
                 guard !granted, seq == 1 else { return false }
@@ -118,6 +118,9 @@ struct ProductLoop {
                 guard edited, msg.tap == 0, msg.keyboard == .request(1) else { return false }
                 revoked = true
                 return lan.send(cipher.seal("blur",["epoch":gate.epoch,"tap":0,"keyboard":1,"focus":23])!)
+            }
+            if edited && msg.t == "edit" && msg.seq == 2 && msg.op == "shortcut" && msg.text == "location" {
+                return lan.send(cipher.seal("edited",["epoch":gate.epoch,"focus":23,"ok":true,"seq":2])!)
             }
             guard msg.t == "edit", msg.seq == 1, msg.keyboard == nil,
                   msg.text == "北京🇨🇳", msg.op == "insert" else { return false }

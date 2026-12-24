@@ -1,9 +1,27 @@
 package dev.leo.touchlab;
 
 import java.nio.charset.StandardCharsets;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Per-editor commit boundary. Composition and candidates never enter the transport. */
 final class ImeCommit {
+    // One entry per host-approved operation. Never send a free-form key code.
+    enum Shortcut {
+        LEFT("left","←","向左"), UP("up","↑","向上"), DOWN("down","↓","向下"), RIGHT("right","→","向右"),
+        ESCAPE("escape","Esc","退出"), TAB("tab","Tab","制表键"),
+        LOCATION("location","⌘L","定位地址栏"), SELECT_ALL("selectAll","⌘A","全选"),
+        UNDO("undo","⌘Z","撤销"), REDO("redo","⇧⌘Z","重做"),
+        COPY("copy","⌘C","复制"), PASTE("paste","⌘V","粘贴"), CUT("cut","⌘X","剪切");
+
+        final String wire, label, description;
+        Shortcut(String wire,String label,String description) {
+            this.wire = wire;
+            this.label = label;
+            this.description = description;
+        }
+    }
+
     // The first request on any new editor may race input connection setup.
     // Visibility or dismissal permanently ends the retry for this editor.
     static final class ShowRetry {
@@ -27,7 +45,11 @@ final class ImeCommit {
         void edit(String operation, String text);
         void invalid();
         void dismiss();
+        default boolean room(int count) { return count <= 8; }
     }
+    private static final Pattern GRAPHEME = Pattern.compile("\\X");
+    private static final int MAX_CONTEXT = 96, KEEP_CONTEXT = 48;
+    private String context = "";
     private final boolean multiline;
     private final Sink sink;
     private boolean active = true;
@@ -41,7 +63,51 @@ final class ImeCommit {
     void end() { if (depth > 0) depth--; }
     boolean available() { return active && depth == 0; }
     void forget() { lastCodePoint = -1; }
-    void revoke() { active = false; depth = 0; lastCodePoint = -1; }
+    void clearContext() { context = ""; depth = 0; forget(); }
+    void revoke() { active = false; clearContext(); }
+
+    static int lastCluster(CharSequence text) {
+        Matcher clusters = GRAPHEME.matcher(text);
+        int start = 0;
+        while (clusters.find()) start = clusters.start();
+        return start;
+    }
+
+    // The IME may revise a recently committed word. Compare only the bounded
+    // suffix typed here, without ever reading the Mac's existing document.
+    String update(String value,long now) {
+        if (!available() || value.equals(context)) return context;
+        int common = 0, removed = 0;
+        Matcher old = GRAPHEME.matcher(context);
+        while (old.find()) {
+            if (removed == 0 && value.startsWith(old.group(),common)) common = old.end();
+            else removed++;
+        }
+        String added = value.substring(common);
+        boolean enter = "\n".equals(added) || "\r\n".equals(added);
+        // Validate the replacement before sending even the first backspace.
+        if ((!added.isEmpty() && !enter && !allowed(added,multiline))
+                || !sink.room(removed + (added.isEmpty() ? 0 : 1))) {
+            clearContext();
+            sink.invalid();
+            return "";
+        }
+        for (int i=0; i<removed && active; i++) backspace(now,false);
+        if (!added.isEmpty()) commit(added,now);
+        if (!active || enter) return context = "";
+        int start = value.lastIndexOf('\n') + 1;
+        if (value.length()-start > MAX_CONTEXT) {
+            Matcher clusters = GRAPHEME.matcher(value);
+            while (clusters.find() && value.length()-start > KEEP_CONTEXT) start = clusters.end();
+        }
+        return context = value.substring(start);
+    }
+
+    void shortcut(Shortcut key) {
+        if (!active) return;
+        clearContext();
+        sink.edit("shortcut",key.wire);
+    }
 
     static boolean allowed(String text, boolean multiline) {
         if (text == null || text.isEmpty() || text.length() > 4096) return false;

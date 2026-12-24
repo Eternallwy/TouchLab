@@ -521,6 +521,31 @@ public final class VideoClientTest implements VideoClient.Listener {
         check(!q.needKey && q.lost==15 && events.isEmpty(),"preserve reordered IDR and successor");
     }
 
+    private void missingKeyRecovery() throws Exception {
+        VideoReorder q = new VideoReorder(this,true,()->true);
+        byte[] key = new byte[CHUNK+13];
+        for (int epoch=2;epoch<=3;epoch++) {
+            q.reset(epoch);
+            q.receive(read(part(epoch,1,IDR,0,SMALL)),0);
+            expect("F"+epoch+"/1K");
+            q.receive(read(part(epoch,3,0,0,SMALL)),20);
+            VideoReorder.Missing hole = q.missing(24);
+            check(hole.frame==2 && hole.mask==0xff,"unknown predecessor");
+            q.requested(hole,24);
+            // The successor is already 40 ms old. A missing predecessor
+            // can turn out to be an IDR during the 90 ms repair window.
+            q.receive(read(part(epoch,2,IDR,0,key)),epoch==2 ? 113 : 114);
+            q.receive(read(part(epoch,2,IDR,1,key)),125);
+            if (epoch==2) {
+                expect("F2/2K"); expect("F2/3P");
+                check(!q.needKey && q.lost==0 && q.lastKeyFrame==2,
+                        "the IDR takes its own deadline when its first part arrives in time");
+            } else {
+                check(q.needKey && q.lost==2 && events.isEmpty(),"never revive an expired reference");
+            }
+        }
+    }
+
     private void relayKeyframes() throws Exception {
         // Twenty-four authenticated data fragments in the Mac's striped order.
         // A relay can deliver a batch per 100 ms even though local UDP is fast.
@@ -1256,6 +1281,7 @@ public final class VideoClientTest implements VideoClient.Listener {
         new VideoClientTest().predictionRepairs();
         new VideoClientTest().reorderedUdpTail();
         new VideoClientTest().swipeRecovery();
+        new VideoClientTest().missingKeyRecovery();
         System.out.println("PASS   TLN1 700 ms 交错首发、仅延迟与连续丢片、补片预算和预测帧单次修复");
         System.out.println("PASS   TLN1 大关键帧选择性补片、纠错优先、轮转与限速、尾片、切屏与硬时限");
         System.out.println("PASS   TLR1 首次、旋转、分屏、刷新率、定期与共享代际变更上报，反馈序号和随机数独立校验");

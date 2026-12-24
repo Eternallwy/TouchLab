@@ -50,6 +50,7 @@ _PHASES = set(MESSAGE) | {
     "focus-missing", "focus-process", "focus-geometry",
     "focus-no-window", "focus-no-match", "focus-unsupported", "focus-invalid", "focus-expired",
     "session-keyboard-request", "session-keyboard-granted",
+    "session-keyboard-resume", "session-keyboard-restored",
     "ready", "closed", "video-subscribed", "share-approved", "capture-started",
     "share-unavailable", "share-permission", "capture-failed", "first-frame-sent",
     "video-paused", "video-resumed", "share-ended", "close-peer-bye",

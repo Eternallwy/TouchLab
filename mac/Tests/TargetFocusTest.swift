@@ -35,6 +35,18 @@ private final class StubEditor: TargetEditor, TargetBackend, @unchecked Sendable
 struct TargetFocusTest {
     private static func compatibility() {
         typealias Rules = TargetEditorRules
+        let keys = [kVK_LeftArrow,kVK_RightArrow,kVK_UpArrow,kVK_DownArrow,kVK_Escape,kVK_Tab,
+                    kVK_ANSI_L,kVK_ANSI_A,kVK_ANSI_Z,kVK_ANSI_Z,kVK_ANSI_C,kVK_ANSI_V,kVK_ANSI_X]
+        precondition(TargetFocus.Shortcut.allCases.count == keys.count)
+        precondition(TargetFocus.Shortcut(rawValue:"return") == nil)
+        for (i,action) in TargetFocus.Shortcut.allCases.enumerated() {
+            guard let (down,up) = TargetKey.events(.shortcut(action),source:nil) else { fatalError() }
+            precondition(down.type == .keyDown && up.type == .keyUp)
+            let flags: CGEventFlags = i < 6 ? [] : (action == .redo ? [.maskCommand,.maskShift] : .maskCommand)
+            for event in [down,up] {
+                precondition(event.flags == flags && event.getIntegerValueField(.keyboardEventKeycode) == Int64(keys[i]))
+            }
+        }
         func route(_ role: String = kAXTextAreaRole, enabled: Bool? = true,
                    sub: String? = nil, protected: Bool = false, readOnly: Bool = false,
                    text: Bool = false, range: Bool = true, value: Bool = true,
@@ -235,6 +247,54 @@ struct TargetFocusTest {
         precondition(grant?.origin == .tap(3))
         held.reset()
         print("PASS   手动复核焦点、撤销、同号点按与迟到回执隔离")
+
+        held.select(epoch:1,bounds:box,activate:false)
+        held.keyboard(epoch:1,seq:4)
+        await wait { grant != nil }
+        let paused = grant!.focusID
+        held.hold()
+        precondition(grant == nil)
+        held.edit(epoch:1,focusID:paused,seq:1,op:.shortcut(.copy)) { precondition(!$0) }
+        held.keyboard(epoch:1,seq:5,resumeFocus:paused)
+        await wait { grant?.origin == .keyboard(5) }
+        let renewed = grant!.focusID
+        precondition(renewed != paused)
+        held.edit(epoch:1,focusID:renewed,seq:1,op:.shortcut(.left)) { results.append($0) }
+        await wait { results.count == 5 }
+        precondition(results.last == true && editor.saved.last == .shortcut(.left))
+        // Pad-only pause can precede the host's deadline.
+        held.keyboard(epoch:1,seq:6,resumeFocus:renewed)
+        await wait { grant?.origin == .keyboard(6) }
+        let inflight = grant!.focusID
+        held.edit(epoch:1,focusID:inflight,seq:1,op:value) { results.append($0) }
+        held.hold()
+        held.keyboard(epoch:1,seq:7,resumeFocus:inflight)
+        precondition(grant == nil && results.count == 6 && results.last == false)
+        held.keyboard(epoch:1,seq:8)
+        await wait { grant?.origin == .keyboard(8) }
+        let dismissed = grant!.focusID
+        held.hold()
+        held.cancel(epoch:1,origin:.keyboard(8),focusID:dismissed)
+        held.keyboard(epoch:1,seq:9,resumeFocus:dismissed)
+        precondition(grant == nil)
+        held.keyboard(epoch:1,seq:10)
+        await wait { grant?.origin == .keyboard(10) }
+        let expired = grant!.focusID
+        held.hold()
+        try? await Task.sleep(nanoseconds:1_450_000_000)
+        held.keyboard(epoch:1,seq:11,resumeFocus:expired)
+        precondition(grant == nil)
+        held.keyboard(epoch:1,seq:12)
+        await wait { grant?.origin == .keyboard(12) }
+        let changed = grant!.focusID
+        held.hold()
+        editor.disable()
+        var denied = false
+        held.onRevoke = { _,origin,_ in denied = origin == .keyboard(13) }
+        held.keyboard(epoch:1,seq:13,resumeFocus:changed)
+        await wait { denied }
+        precondition(grant == nil && editor.saved == [.backspace,value,.shortcut(.left)])
+        print("PASS   快捷键白名单、暂停后同控件新授权、在途编辑、撤回、超时及失焦均不续接")
 
         precondition(!TargetFocus.Edit.newline.valid(multiline:false))
         for item in ["", "\n", "\r", "\t", "\0", "\u{2028}", String(repeating:"a",count:4097)] {

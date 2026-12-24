@@ -78,10 +78,35 @@ public final class VideoPresentationTest {
         assert p.status(0,5) && p.mode()==GESTURES && !p.presented(second);
     }
 
+    private static void submissionRate() {
+        VideoPresentation.SubmissionRate rate = new VideoPresentation.SubmissionRate();
+        rate.start(1,640,2000);
+        assert !rate.changed(640) && rate.changed(641);
+        assert rate.sample(1,700,2999) == 0;
+        assert rate.summary(1,1920,1080,2999).contains("采样中");
+        assert rate.sample(1,730,3500) == 60;
+        assert rate.summary(1,1920,1080,3500).equals("图像 1920×1080 · 送显 60 帧/秒");
+        assert rate.summary(1,1920,1080,5500).contains("采样中");
+        assert rate.summary(2,1920,1080,5500).equals("等待画面");
+        // A screen change advances the generation without resetting the decoder counter.
+        rate.start(2,812,5600);
+        assert rate.sample(1,999,6600) == 0;
+        assert rate.summary(2,1080,1920,6600).contains("采样中");
+        assert rate.sample(2,842,6600) == 30;
+        // Rotation can reuse a surface and generation. Never reuse a partial interval.
+        rate.start(2,868,7000);
+        assert rate.summary(2,1080,1920,7000).contains("采样中");
+        assert rate.sample(2,868,8000) == 0;
+        assert rate.summary(2,1080,1920,8000).equals("图像 1080×1920 · 送显 0 帧/秒");
+        assert rate.sample(2,1,9000) == 0 && rate.summary(2,1080,1920,9000).contains("采样中");
+        assert rate.summary(2,0,0,9000).equals("等待画面");
+    }
+
     public static void main(String[] args) {
         staticPicture();
         rotations();
         switching();
-        System.out.println("PASS   静态画面、等比转屏、显示区域重建、解码重试、超时遮蔽、切屏及停止共享");
+        submissionRate();
+        System.out.println("PASS   静态画面、等比转屏、显示区域重建、解码重试、超时遮蔽、切屏和送显帧率");
     }
 }

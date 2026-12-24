@@ -489,6 +489,48 @@ public final class AvcFrameTest {
         assert q.waitOverflows==1 && q.bridged==0;
     }
 
+    private static void afterRadioGap() {
+        // Match the observed 43,656-byte, 1,804 us burst after >32 ms
+        // without codec output. Out-of-order references must never qualify.
+        for (int test=0;test<=7;test++) {
+            AvcFrame.Pending q = new AvcFrame.Pending(true);
+            assert !q.offer(new AvcFrame(new byte[8],true,960,624,1,10_000),true);
+            assert q.poll().number==1;
+            q.submitted(10_000,20_000,test==1 ? 0 : test==2 ? 2 : 1);
+            int bytes = test==3 ? 65537 : 43656;
+            long end = test==4 ? 140_000 : 81_804;
+            long span = test==5 ? 4_000 : 1_804;
+            for (int n=0;n<7;n++) {
+                int size = bytes/7 + (n==6 ? bytes%7 : 0);
+                int number = n+2+(test==6 ? 1 : 0);
+                boolean dropped = q.offer(new AvcFrame(new byte[size],false,960,624,number,
+                        end-span+n*span/6),test!=7);
+                assert dropped==(test!=0 && n==6) : test;
+            }
+            if (test==0) {
+                assert q.idleExpanded==1 && q.overflows==0;
+                assert !q.offer(new AvcFrame(new byte[65536-bytes],false,960,624,9,end+1),true);
+                assert q.idleExpanded==2 && q.size()==8;
+                for (int n=2;n<=9;n++) assert q.poll().number==n;
+            } else assert q.empty() && q.idleExpanded==0 && q.overflows==1;
+        }
+    }
+
+    private static void fastBacklog() {
+        for (long tick : new long[]{8333,11111,16667}) {
+            AvcFrame.RenderClock c = new AvcFrame.RenderClock();
+            c.cadence(tick);
+            long assembled=1_000_000, slot=assembled+tick, now=assembled+tick-500;
+            long due=c.relayTargetUs(now,assembled,slot,1,now,8333,true);
+            assert due>=now && due<=assembled+tick : "decode time counts against a busy frame's budget";
+            now+=1000;
+            assert c.relayTargetUs(now,assembled,slot,1,now,8333,true)==now;
+            assert !c.paced : "no extra hold after a full tick";
+            assert c.relayTargetUs(now,assembled,slot,0,now,8333,true)>now
+                    : "keep normal smoothing with no successor";
+        }
+    }
+
     private static void highRefresh() {
         for (int hz:new int[]{120,90,60}) for (int grid:new int[]{6944,8333}) {
             for (boolean relay:new boolean[]{false,true}) {
@@ -532,6 +574,8 @@ public final class AvcFrameTest {
     }
 
     public static void main(String[] args) {
+        afterRadioGap();
+        fastBacklog();
         highRefresh();
         fastRelayClock();
         udpBridge();

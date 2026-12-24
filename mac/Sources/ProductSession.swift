@@ -106,6 +106,10 @@ final class ProductSession: ObservableObject {
     private func notice(_ text: String) { send("notice",["message":text]) }
 
     private func wireFocus() {
+        focus.onLeaseCheck = { [weak self] in
+            guard let self else { return }
+            self.holdIfNeeded(at:self.now)
+        }
         focus.onMiss = { [weak self] miss in
             guard let mesh = self?.mesh else { return }
             switch miss {
@@ -126,7 +130,7 @@ final class ProductSession: ObservableObject {
         focus.onGrant = { [weak self] grant in
             guard let self, self.canInput(grant.epoch) else { return }
             self.mesh?.phase(.focus)
-            if case .keyboard = grant.origin { self.mesh?.phase(.keyboardGranted) }
+            if case .keyboard = grant.origin { self.mesh?.phase(grant.resumed ? .keyboardRestored : .keyboardGranted) }
             let box = grant.rect
             let rect = [box.minX, box.minY, box.width, box.height].map { Int(($0*100_000).rounded()) }
             var fields = Self.focusFields(epoch:grant.epoch,origin:grant.origin,id:grant.focusID)
@@ -176,6 +180,9 @@ final class ProductSession: ObservableObject {
         case "insert":
             guard let text = m.text, (1...4096).contains(text.utf8.count) else { return false }
             op = .insert(text)
+        case "shortcut":
+            guard manualKeyboard, let key = m.text.flatMap(TargetFocus.Shortcut.init(rawValue:)) else { return false }
+            op = .shortcut(key)
         case "backspace": op = .backspace
         case "newline": op = .newline
         default: return false
@@ -240,8 +247,16 @@ final class ProductSession: ObservableObject {
             guard let id = m.id, let token = m.token, let epoch = m.epoch,
                   let seq = m.seq, seq > 0 else { return false }
             guard gate.acceptKeyboard(id:id,token:token,epoch:epoch,seq:seq) else { return true }
-            mesh?.phase(.keyboardRequest)
+            mesh?.phase(m.resumeFocus == nil ? .keyboardRequest : .keyboardResume)
             guard canInput(epoch) else { denyKeyboard(epoch,seq); return true }
+            if let old = m.resumeFocus {
+                guard manualKeyboard, old > 0, m.tap == keyboardOrder.lastTap, keyboardOrder.waiting == nil else {
+                    denyKeyboard(epoch,seq)
+                    return true
+                }
+                focus.keyboard(epoch:epoch,seq:seq,resumeFocus:old)
+                return true
+            }
             if !manualKeyboard { focus.keyboard(epoch:epoch,seq:seq); return true }
             guard let tap = m.tap else { denyKeyboard(epoch,seq); return true }
             focus.revoke()
@@ -360,11 +375,11 @@ final class ProductSession: ObservableObject {
         controlling = false
         mesh?.phase(.controlHeld)
         message = "控制已暂停，等待网络恢复…"
-        // The screen binding survives. No gesture or editor does.
+        // Tell the Pad why the old focus is being retired before its blur.
+        send("control",state(held:true))
         cancel?()
         keyboardOrder.cancel()
-        focus.revoke()
-        send("control",state(held:true))
+        if manualKeyboard { focus.hold() } else { focus.revoke() }
     }
 
     func freshControl(_ t: TimeInterval, sentAt: TimeInterval, packet: LivePacket) -> Bool {

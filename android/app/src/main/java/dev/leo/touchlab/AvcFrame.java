@@ -83,13 +83,15 @@ final class AvcFrame {
     static final class Pending {
         private static final long BURST_US = 12_000, BRIDGE_US = 24_000, RECENT_OUTPUT_US = 32_000;
         private static final int TAIL_BYTES = 32*1024, FAST_BYTES = 96*1024;
+        private static final int IDLE_BURST_US = 4_000, IDLE_BYTES = 64*1024, IDLE_LIMIT_US = 120_000;
         private final ArrayDeque<AvcFrame> frames = new ArrayDeque<>();
         private final boolean relay443;
         private boolean needsKey = true, bridgeUsed;
         private long keyUs, outputUs = Long.MIN_VALUE;
+        private int drainedThrough;
         int dropped, burstFrames, overflows, relayExtra, peak;
         int bridged, waitOverflows, capacityOverflows;
-        int expanded, overflowBytes, recentOverflows, quietOverflows;
+        int expanded, idleExpanded, overflowBytes, recentOverflows, quietOverflows;
         long overflowSpanUs;
 
         Pending() { this(false); }
@@ -116,6 +118,7 @@ final class AvcFrame {
 
         void reset() {
             needsKey = true;
+            drainedThrough = 0;
             outputUs = Long.MIN_VALUE;
             dropped += frames.size();
             frames.clear();
@@ -124,8 +127,13 @@ final class AvcFrame {
         // Only successful Surface submissions from this chain count. A previous
         // IDR's last output might still have been inside MediaCodec at reset.
         void submitted(long ptsUs, long nowUs) {
+            submitted(ptsUs,nowUs,0);
+        }
+
+        void submitted(long ptsUs, long nowUs, int drainedFrame) {
             if (!needsKey && ptsUs>=keyUs && ptsUs<=nowUs) {
                 outputUs = nowUs;
+                drainedThrough = drainedFrame;
                 bridgeUsed = false;
             }
         }
@@ -135,15 +143,22 @@ final class AvcFrame {
                     && incoming.arrivedUs-outputUs<RECENT_OUTPUT_US;
         }
 
-        // Ordered delivery keeps its tiny twelve-picture allowance. A UDP
-        // repair can release all eight references together. Admit a larger
-        // burst only while the decoder is progressing, still within 12 ms.
+        // A radio gap can leave a healthy decoder idle until one UDP repair
+        // releases all eight pictures. Require proof that the exact previous
+        // frame drained the codec and a tighter time and byte limit in this case.
         private boolean admitTail(AvcFrame incoming,boolean fast) {
             if (!consecutive(incoming,fast)) return false;
             int bytes = burstBytes(incoming);
             if (bytes<=TAIL_BYTES) return true;
-            if (!fast || bytes>FAST_BYTES || !recentOutput(incoming)) return false;
-            expanded++;
+            if (!fast || bytes>FAST_BYTES) return false;
+            if (recentOutput(incoming)) expanded++;
+            else {
+                AvcFrame first = frames.getFirst();
+                if (drainedThrough<=0 || first.number!=drainedThrough+1 || outputUs>first.arrivedUs
+                        || incoming.arrivedUs-outputUs>=IDLE_LIMIT_US || bytes>IDLE_BYTES
+                        || incoming.arrivedUs-first.arrivedUs>=IDLE_BURST_US) return false;
+                idleExpanded++;
+            }
             return true;
         }
 
@@ -383,6 +398,9 @@ final class AvcFrame {
             if (slot-assembled<=11_000 && now-previous>=period)
                 budget = Math.min(budget,10_000);
             long cap = Math.min(assembled+RELAY_BUDGET_US,now+budget);
+            // With a successor already waiting, decoding and pacing share
+            // one fast source tick. Don't add a second tick to a late output.
+            if (fast && behind==1) cap = Math.min(cap,Math.max(now,assembled+tickUs));
             long aim = Math.min(cap,now+slot-assembled);
             long center = pulse-period/2;
             long target = center+Math.round((aim-center)/(double)period)*period;

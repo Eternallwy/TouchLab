@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/netip"
 	"slices"
+	"time"
 
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/netcheck"
@@ -14,10 +15,45 @@ import (
 // RefreshDiscovery asks the existing tsnet UDP socket to refresh its
 // advertised endpoints. The host may have waited minutes for enrollment.
 // Never substitute the port of TouchLab's separate connected relay socket.
-func (n *Node) RefreshDiscovery() {
+func (n *Node) RefreshDiscovery() bool {
 	if n.stun {
 		n.server.Sys().MagicSock.Get().ReSTUN("touchlab-peer-synchronized")
 	}
+	return n.stun
+}
+
+// GetGlobalAddrs in tsnet v1.104.7 omits a second IPv4 mapping observed
+// only once. A delayed first reply can overlap a probe to the other STUN
+// node. Give the peer a short chance to try that exact same-socket result.
+// This is only an address hint; both authenticated path checks still apply.
+const alternateLifetime = 12 * time.Second
+
+type alternateMapping struct {
+	bound, expires time.Time
+	endpoint       netip.AddrPort
+}
+
+func (a *alternateMapping) observe(report *netcheck.Report, now time.Time) netip.AddrPort {
+	if !now.Before(a.expires) {
+		a.endpoint = netip.AddrPort{}
+	}
+	if report == nil || !report.UDP || !report.IPv4 || !report.MappingVariesByDestIP.EqualBool(true) ||
+		!report.Now.After(a.bound) || report.Now.After(now) || now.Sub(report.Now) >= alternateLifetime ||
+		!report.GlobalV4.Addr().Is4() || !publicEndpoint(report.GlobalV4) ||
+		len(report.GlobalV4Counters) != 2 || report.GlobalV4Counters[report.GlobalV4] < 1 {
+		return a.endpoint
+	}
+	for ap, count := range report.GlobalV4Counters {
+		if ap == report.GlobalV4 || count != 1 || !ap.Addr().Is4() || !publicEndpoint(ap) {
+			continue
+		}
+		// SetStaticEndpoints triggers a fresh netcheck. Don't chase changing
+		// mappings in a feedback loop, or age a cached result from poll time.
+		if !a.endpoint.IsValid() || a.endpoint == ap {
+			a.endpoint, a.expires = ap, report.Now.Add(alternateLifetime)
+		}
+	}
+	return a.endpoint
 }
 
 // A DERP pong can win the CLI ping while a later authenticated UDP pong

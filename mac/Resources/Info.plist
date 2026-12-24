@@ -5,8 +5,8 @@
 <key>CFBundleDisplayName</key><string>触界</string>
 <key>CFBundleName</key><string>触界</string>
 <key>CFBundleIdentifier</key><string>dev.leo.touchlab</string>
-<key>CFBundleVersion</key><string>61</string>
-<key>CFBundleShortVersionString</key><string>0.2.9</string>
+<key>CFBundleVersion</key><string>62</string>
+<key>CFBundleShortVersionString</key><string>0.2.10</string>
 <key>CFBundleExecutable</key><string>TouchLab</string>
 <key>CFBundleIconFile</key><string>TouchLab</string>
 <key>CFBundlePackageType</key><string>APPL</string>

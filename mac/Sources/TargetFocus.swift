@@ -107,9 +107,33 @@ final class TargetFocus {
         let origin: Origin
         let rect: CGRect
         let multiline: Bool
+        let resumed: Bool
+    }
+    enum Shortcut: String, CaseIterable {
+        case left, right, up, down, escape, tab, location, selectAll, undo, redo, copy, paste, cut
+
+        var binding: (Int, CGEventFlags) {
+            switch self {
+            case .left: return (kVK_LeftArrow, [])
+            case .right: return (kVK_RightArrow, [])
+            case .up: return (kVK_UpArrow, [])
+            case .down: return (kVK_DownArrow, [])
+            case .escape: return (kVK_Escape, [])
+            case .tab: return (kVK_Tab, [])
+            case .location: return (kVK_ANSI_L, .maskCommand)
+            case .selectAll: return (kVK_ANSI_A, .maskCommand)
+            case .undo: return (kVK_ANSI_Z, .maskCommand)
+            case .redo: return (kVK_ANSI_Z, [.maskCommand, .maskShift])
+            case .copy: return (kVK_ANSI_C, .maskCommand)
+            case .paste: return (kVK_ANSI_V, .maskCommand)
+            case .cut: return (kVK_ANSI_X, .maskCommand)
+            }
+        }
+
+        var movesFocus: Bool { self == .tab || self == .location || self == .escape }
     }
     enum Edit: Equatable {
-        case insert(String), backspace, newline
+        case insert(String), backspace, newline, shortcut(Shortcut)
 
         func valid(multiline: Bool) -> Bool {
             switch self {
@@ -120,7 +144,7 @@ final class TargetFocus {
                     return $0.properties.generalCategory != .control
                 }
             case .newline: return multiline
-            case .backspace: return true
+            case .backspace, .shortcut: return true
             }
         }
     }
@@ -145,6 +169,15 @@ final class TargetFocus {
     private var serial: UInt32 = 0
     private var editor: TargetEditor?
     private var grant: Grant?
+    // This reference cannot post input. Only a fresh, one-shot request may
+    // validate that exact receiver. Never ask the backend for a replacement.
+    private struct Suspended {
+        let grant: Grant
+        let editor: TargetEditor
+        let deadline: TimeInterval
+    }
+    private var suspended: Suspended?
+    var onLeaseCheck: (() -> Void)?
     private var committed: UInt32 = 0
     private var pending = [Pending]()
     private var expires: TimeInterval = 0
@@ -159,13 +192,36 @@ final class TargetFocus {
     }
 
     func cancel(epoch: UInt32, origin: Origin, focusID: UInt32) {
+        if let old = suspended?.grant, old.epoch == epoch, old.origin == origin,
+           focusID == 0 || old.focusID == focusID {
+            suspended = nil
+            return
+        }
         // A client may have cancelled before the grant reached it.
         guard epoch == self.epoch, origin == self.origin,
               focusID == 0 || focusID == grant?.focusID else { return }
         revoke()
     }
 
+    private func checkpoint() -> Suspended? {
+        guard let grant, case .keyboard = grant.origin, let editor,
+              pending.isEmpty, now < expires else { return nil }
+        return Suspended(grant:grant,editor:editor,deadline:min(now+1.4,expires))
+    }
+
+    func hold() {
+        let old = checkpoint()
+        revoke()
+        guard let old else { return }
+        suspended = old
+        let r = revision
+        DispatchQueue.main.asyncAfter(deadline:.now()+1.4) { [weak self] in
+            if self?.revision == r { self?.suspended = nil }
+        }
+    }
+
     func revoke() {
+        suspended = nil
         revision &+= 1
         let previous = origin
         let id = grant?.focusID ?? 0
@@ -213,12 +269,23 @@ final class TargetFocus {
         resolve(epoch:epoch,origin:.tap(tapID),point:point)
     }
 
-    func keyboard(epoch: UInt32, seq: UInt32) {
-        guard seq > 0, seq <= UInt32(Int32.max) else { return }
-        resolve(epoch:epoch,origin:.keyboard(seq),point:nil)
+    func keyboard(epoch: UInt32, seq: UInt32, resumeFocus: UInt32? = nil) {
+        guard seq > 0, seq <= UInt32(Int32.max), epoch == self.epoch else { return }
+        guard let resumeFocus else {
+            resolve(epoch:epoch,origin:.keyboard(seq),point:nil)
+            return
+        }
+        // The Pad can hit its shorter deadline while the Mac is still live.
+        guard let old = suspended ?? checkpoint(), old.grant.focusID == resumeFocus,
+              old.grant.epoch == epoch, case .keyboard(let previous) = old.grant.origin,
+              previous < seq, now < old.deadline else {
+            onRevoke?(epoch,.keyboard(seq),0)
+            return
+        }
+        resolve(epoch:epoch,origin:.keyboard(seq),point:nil,resuming:old)
     }
 
-    private func resolve(epoch: UInt32, origin: Origin, point: CGPoint?) {
+    private func resolve(epoch: UInt32, origin: Origin, point: CGPoint?, resuming: Suspended? = nil) {
         guard epoch > 0, epoch == self.epoch else { return }
         revoke()
         guard allowed(epoch), point.map({ bounds.contains($0) }) ?? true, serial < UInt32(Int32.max) else {
@@ -226,7 +293,8 @@ final class TargetFocus {
             return
         }
         self.origin = origin
-        let r = revision, check = permit(until:now+0.55)
+        let deadline = min(now+0.55,resuming?.deadline ?? .infinity)
+        let r = revision, check = permit(until:deadline)
         let activity = backend is AXTargetBackend ? AXTargetEditor.localActivity : nil
         // The click is already posted. Let the destination make its field the
         // first responder. Web content can publish its AX focus a few turns later.
@@ -235,14 +303,19 @@ final class TargetFocus {
             for delay in [0.0,0.045,0.095] {
                 if delay > 0 { Thread.sleep(forTimeInterval:delay) }
                 guard check(), activity == nil || activity == AXTargetEditor.localActivity else { break }
+                if let resuming {
+                    if resuming.editor.valid() { candidate = resuming.editor }
+                    break
+                }
                 candidate = backend.editor(at:point,in:bounds)
                 if candidate != nil { break }
             }
             let accepted = check() && (activity == nil || activity == AXTargetEditor.localActivity) ? candidate : nil
-            let miss: Miss = candidate == nil ? ((backend as? AXTargetBackend)?.miss ?? .validation) : .elapsed
+            let miss: Miss = candidate != nil ? .elapsed :
+                (resuming == nil ? (backend as? AXTargetBackend)?.miss ?? .validation : .validation)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.revision == r else { return }
-                guard let accepted, self.allowed(epoch),
+                guard let accepted, self.now < deadline, self.allowed(epoch),
                       let rect = Self.normalized(accepted.rect,in:bounds) else {
                     self.onMiss?(miss)
                     self.revoke()
@@ -250,7 +323,7 @@ final class TargetFocus {
                 }
                 self.serial += 1
                 let grant = Grant(epoch:epoch,focusID:self.serial,origin:origin,
-                                  rect:rect,multiline:accepted.multiline)
+                                  rect:rect,multiline:accepted.multiline,resumed:resuming != nil)
                 self.editor = accepted
                 self.grant = grant
                 self.expires = self.now+30
@@ -272,7 +345,12 @@ final class TargetFocus {
     private func monitor(_ r: UInt64) {
         DispatchQueue.main.asyncAfter(deadline:.now()+0.18) { [weak self] in
             guard let self, self.revision == r, let editor = self.editor else { return }
-            guard self.allowed(self.epoch), self.now < self.expires else { self.revoke(); return }
+            if !self.allowed(self.epoch) {
+                self.onLeaseCheck?()
+                if self.revision == r { self.revoke() }
+                return
+            }
+            guard self.now < self.expires else { self.revoke(); return }
             self.queue.async { [weak self] in
                 let valid = editor.valid()
                 DispatchQueue.main.async { [weak self] in
@@ -290,6 +368,7 @@ final class TargetFocus {
             reply(false)
             return
         }
+        if case .shortcut = op, case .tap = grant.origin { reply(false); return }
         if seq <= committed { reply(true); return }
         if let i = pending.firstIndex(where:{ $0.seq == seq }) {
             guard pending[i].operation == op, pending[i].replies.count < 4 else {
@@ -632,8 +711,8 @@ private final class AXTargetBackend: TargetBackend, @unchecked Sendable {
     }
 }
 
-// Build a single balanced key pair for the verified process. Never generate
-// Return or shortcuts. Check the event's own UTF-16 payload before dispatch
+// Build a balanced pair for the verified process. No arbitrary key codes
+// or Return. Check the event's own UTF-16 payload before dispatch
 // so a long IME commit cannot be silently truncated or partially replayed.
 enum TargetKey {
     static func post(_ op: TargetFocus.Edit, to pid: pid_t, permit: () -> Bool) -> Bool {
@@ -649,11 +728,18 @@ enum TargetKey {
 
     static func events(_ op: TargetFocus.Edit, source: CGEventSource?) -> (CGEvent,CGEvent)? {
         guard op.valid(multiline:false) else { return nil }
-        let key = CGKeyCode(op == .backspace ? kVK_Delete : kVK_ANSI_A)
+        let binding: (Int, CGEventFlags)
+        switch op {
+        case .shortcut(let action): binding = action.binding
+        case .backspace: binding = (kVK_Delete, [])
+        case .insert: binding = (kVK_ANSI_A, [])
+        case .newline: return nil
+        }
+        let key = CGKeyCode(binding.0)
         guard let down = CGEvent(keyboardEventSource:source,virtualKey:key,keyDown:true),
               let up = CGEvent(keyboardEventSource:source,virtualKey:key,keyDown:false) else { return nil }
         for event in [down,up] {
-            event.flags = []
+            event.flags = binding.1
             if case .insert(let text) = op {
                 let units = Array(text.utf16)
                 event.keyboardSetUnicodeString(stringLength:units.count,unicodeString:units)
@@ -674,7 +760,7 @@ private final class WindowKeyboard: TargetEditor, @unchecked Sendable {
     let multiline = false
     let rect: CGRect
     private let app, window: AXUIElement
-    private let field: AXUIElement?
+    private var field: AXUIElement?
     private let pid: pid_t
     private let bounds: CGRect
     private let activity: [UInt32]
@@ -704,27 +790,40 @@ private final class WindowKeyboard: TargetEditor, @unchecked Sendable {
                                                field:current.field.flatMap(AXTarget.frame))
     }
 
-    func valid() -> Bool {
+    func valid() -> Bool { validate(rebind:false) }
+
+    private func validate(rebind: Bool) -> Bool {
         guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
               AXTargetEditor.localActivity == activity, AXTarget.active(app,window:window,in:bounds) else { return false }
         let current = Self.receiver(app)
         guard current.ok else { return false }
-        guard let field else { return current.field == nil }
-        guard let fresh = current.field, CFEqual(fresh,field), AXTarget.pid(fresh) == pid else { return false }
+        guard let fresh = current.field else { return field == nil }
+        guard rebind || field.map({ CFEqual(fresh,$0) }) == true, AXTarget.pid(fresh) == pid else { return false }
         if let owner = AXTarget.node(fresh,kAXWindowAttribute), !CFEqual(owner,window) { return false }
         guard let safety = AXTarget.protection(fresh) else { return false }
         let isText = AXTarget.isEditor(fresh)
         let enabled = AXTarget.attr(fresh,kAXEnabledAttribute) as? Bool
-        return TargetEditorRules.permitsKeyboard(
+        let allowed = TargetEditorRules.permitsKeyboard(
             subrole:safety.subrole,protected:safety.protected,
             readOnly:AXTarget.attr(fresh,"AXReadOnly") as? Bool == true,
             editable:isText ? AXTarget.attr(fresh,"AXEditable") as? Bool : nil,
             enabled:enabled,writableArea:enabled == false && AXTarget.role(fresh) == kAXTextAreaRole &&
                 AXTarget.writable(fresh,kAXSelectedTextAttribute))
+        if allowed && rebind { field = fresh }
+        return allowed
     }
 
     func apply(_ op: TargetFocus.Edit, permit: () -> Bool) -> Bool {
-        TargetKey.post(op,to:pid) { self.valid() && permit() && self.activity == AXTargetEditor.localActivity }
+        let posted = TargetKey.post(op,to:pid) {
+            self.valid() && permit() && self.activity == AXTargetEditor.localActivity
+        }
+        if posted, case .shortcut(let key) = op, key.movesFocus {
+            // Let the app process Tab, Esc or Command-L. Serialize the next
+            // edit behind one same-window recheck on the AX queue only.
+            Thread.sleep(forTimeInterval:0.045)
+            if permit() { _ = validate(rebind:true) }
+        }
+        return posted
     }
 }
 
@@ -780,9 +879,11 @@ private final class AXTargetEditor: TargetEditor, @unchecked Sendable {
 
     func apply(_ op: TargetFocus.Edit, permit: () -> Bool) -> Bool {
         guard op.valid(multiline:multiline), valid() else { return false }
+        if case .shortcut = op { return false }
         if route == .application { return postKey(op,permit:permit) }
         let replacement: String
         switch op {
+        case .shortcut: return false
         case .insert(let value): replacement = value
         case .newline: replacement = "\n"
         case .backspace:

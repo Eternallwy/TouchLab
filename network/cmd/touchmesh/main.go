@@ -257,7 +257,7 @@ func serveEndpoint(ctx context.Context, stop context.CancelFunc, s *bufio.Scanne
 	}
 	defer n.Close()
 	if v.endpoint.ServerName == "udp" {
-		stopAdvertising := n.AdvertiseIPv6(nativeCandidate(v.mac))
+		stopAdvertising := n.AdvertiseCandidates(nativeCandidate(v.mac))
 		defer stopAdvertising()
 	}
 	fmt.Println("UP")
