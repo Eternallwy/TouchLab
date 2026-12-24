@@ -129,6 +129,7 @@ final class Session: ObservableObject {
         return swipeChecks.arm(bounds,completion:completion)
     }
     static func cancelSwipeCheck(reset: Bool = false) { swipeChecks.abort(reset:reset) }
+    static func pauseSwipeCheck() -> Bool { swipeChecks.pause() }
     let meter = MotionMeter()
     var fraction: Double { meter.reading.fraction }
     var label: String { meter.reading.label }
@@ -647,5 +648,12 @@ private final class DisplaySwipeChecks {
         trial?.markers.forEach { $0.orderOut(nil) }
         trial = nil
         if reset { passed.removeAll() }
+    }
+
+    // An armed check has no fingers down. Settling only observes the local
+    // markers. Keep their original deadlines, never resume an active swipe.
+    func pause() -> Bool {
+        if trial?.state == .moving { abort(reset:false) }
+        return trial != nil
     }
 }

@@ -262,7 +262,7 @@ final class LiveMesh {
         case rendered = "session-rendered", unlocked = "session-ready", focus = "session-focus"
         case controlHeld = "session-control-held", controlRestored = "session-control-restored"
         case edit = "session-edited", deniedEdit = "session-rejected", swipeVerified = "session-swipe-ok"
-        case swipeFailed = "session-swipe-disabled"
+        case swipeStarted = "session-swipe-started", swipeFailed = "session-swipe-disabled"
         case subscribed = "video-subscribed"
         case shareApproved = "share-approved", captureStarted = "capture-started"
         case shareUnavailable = "share-unavailable", sharePermission = "share-permission", captureFailed = "capture-failed"

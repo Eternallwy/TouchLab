@@ -429,8 +429,11 @@ class PadReportTests(unittest.TestCase):
         self.write("phases.log", "1 TL_PHASE session-target\n2 TL_PHASE capture-started\n"
                    "3 TL_PHASE session-control-held\n3.4 TL_PHASE session-control-restored\n"
                    "4 TL_PHASE session-rejected\n5 TL_PHASE session-control-held\n"
-                   "6 TL_PHASE session-control-restored private_key\n7 TL_PHASE video-paused\n")
+                   "6 TL_PHASE session-control-restored private_key\n7 TL_PHASE video-paused\n"
+                   "8 TL_PHASE session-swipe-started\n9 TL_PHASE session-swipe-started extra\n")
         report = summarize(self.root)
+        self.assertIn("开始三指验证 1 次", report)
+        self.assertIn("三指验证通过 0 次", report)
         self.assertIn("暂停输入 2 次，沿用原画面恢复控制 1 次", report)
         self.assertIn("启动采集 1 次，暂停视频 1 次，拒绝编辑 1 次", report)
         self.assertNotIn("private_key", report)

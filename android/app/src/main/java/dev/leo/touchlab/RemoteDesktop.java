@@ -35,8 +35,10 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     private enum Sheet { NONE, SELECT, GESTURES, QUALITY, LEAVE, ASK }
     private Sheet sheet = Sheet.NONE;
     private boolean closed, manual, timedOut, fallback, lostScreen, tools, speed;
-    private boolean screenChanging, unconfirmedEdit;
-    private long waitSince, stoppedAt, editAt, tappedAt;
+    private boolean screenChanging, unconfirmedEdit, editorInterrupted, gestureInterrupted;
+    private long waitSince, stoppedAt, editAt, tappedAt, requestedAt;
+    private static final String UNCERTAIN = "上次操作结果未确认，请先核对，勿重复操作";
+    private long uncertainUntil, editorRevokedUntil;
     private final Runnable poll = this::tick;
     private View handle, banner, floating, keyBar, focusBox;
     private RemoteEditor editor;
@@ -138,12 +140,13 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
                         integer(obj,"epoch"),integer(obj,"tap"),integer(obj,"focus"));
                 if (result != ControlTarget.Revocation.STALE) {
                     boolean typing = editor != null;
+                    if (typing) editorRevokedUntil = now()+2600;
                     editAt = 0;
                     hideEditor(false);
                     paint();
                     if (result == ControlTarget.Revocation.UNCONFIRMED) {
                         rejected++;
-                        notice("无法确认输入，请在 Mac 画面核对");
+                        notice(UNCERTAIN);
                     } else if (typing) notice("输入已取消，请重新点按输入框");
                 }
                 break;
@@ -153,7 +156,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
                         rejected++;
                         hideEditor(false);
                         paint();
-                        notice("无法确认输入，请在 Mac 画面核对");
+                        notice(UNCERTAIN);
                     } else {
                         committed++;
                         editAt = target.outstanding() == 0 ? 0 : now();
@@ -168,8 +171,11 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
                         paint();
                         notice(text);
                         break;
-                    case "请点按目标屏幕上的窗口": case "请在 Mac 上输入":
-                    case "请在 Mac 上验证此屏的三指切换": case "已暂停控制":
+                    case "请先把鼠标移到另一块屏幕": case "暂时无法验证，请稍后重试":
+                    case "请在 Mac 上验证此屏的三指切换":
+                        verificationDeclined(text);
+                        break;
+                    case "请点按目标屏幕上的窗口": case "请在 Mac 上输入": case "已暂停控制":
                     case "Mac 端需要辅助功能权限": notice(text); break;
                     default: break; // No arbitrary peer strings in UI or diagnostics.
                 }
@@ -258,27 +264,39 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
                 || (obj.has("token") && integer(obj,"token") != target.desired())) return;
         int id = integer(obj,"id"), epoch = integer(obj,"epoch");
         boolean live = flag(obj,"live"), swipe = flag(obj,"swipe");
+        boolean checking = obj.has("checking") && flag(obj,"checking");
+        boolean verify = obj.has("verify") && flag(obj,"verify") && obj.has("token");
+        boolean previous = target.checking(), requested = target.requested();
         if (obj.has("held")) {
             boolean held = flag(obj,"held");
             boolean paused = target.inputPaused();
             int tap = target.tap(), focus = target.focus(), pending = target.outstanding();
-            if (!obj.has("token") || !target.hold(id,integer(obj,"token"),epoch,live,swipe,held)) return;
+            if (!obj.has("token") || !target.hold(id,integer(obj,"token"),epoch,live,swipe,held,verify,checking)) return;
             if (held) {
                 client.target(0,false);
                 if (!paused) freezeInput(tap,focus,pending);
             } else {
                 client.target(epoch,swipe);
                 connectionChanged();
+                if (previous && !target.checking()) verificationResult();
             }
             return;
         }
         boolean update = target.ready();
-        boolean checking = obj.has("checking") && flag(obj,"checking");
-        if (!target.confirm(id,epoch,live,swipe) || target.held()) return;
+        if (!target.confirm(id,epoch,live,swipe,verify,checking) || target.held()) return;
         client.target(target.live() ? target.epoch() : 0,target.swipe());
         if (update) {
-            if (checking) notice("请三指横滑一次，等待 Mac 核验结果");
-            else notice(target.swipe() ? "已开启此屏三指切换" : "请在 Mac 上验证此屏的三指切换");
+            if (previous != target.checking() || requested) {
+                touch.interrupt("验证状态改变，请重新落指");
+                client.requireNewDown();
+                if (target.checking()) {
+                    blur(true,false);
+                    if (sheet == Sheet.GESTURES) sheet = Sheet.NONE;
+                    tools = false;
+                }
+            }
+            paint();
+            if (!target.checking() && (previous || requested)) verificationResult();
             return;
         }
         confirmed++;
@@ -287,7 +305,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         timedOut = false;
         tools = !target.live();
         paint();
-        if (target.live()) {
+        if (target.live() && !target.checking()) {
             if (fallback) notice("切换超时，已恢复"+name());
             else if (screenChanging) notice("已切换到"+name());
             else notice("控制已恢复，请重新落指");
@@ -296,6 +314,8 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     }
 
     private void stopInput() {
+        editorInterrupted = gestureInterrupted = false;
+        editorRevokedUntil = 0;
         client.target(0,false);
         touch.interrupt("屏幕或控制权限改变");
         hideEditor(false);
@@ -304,7 +324,10 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     }
 
     private void freezeInput(int tap,int focus,int pending) {
-        unconfirmedEdit |= pending > 0;
+        // The host may revoke the editor immediately before its hold.
+        unconfirmedEdit |= pending > 0 || now() < uncertainUntil;
+        editorInterrupted |= editor != null || now() < editorRevokedUntil;
+        gestureInterrupted |= link.motion.contact.held() || link.motion.engine.active();
         inputPauses++;
         touch.interrupt("控制已暂停，请重新落指");
         if (tap != 0) stream.send("blur","epoch",target.epoch(),"tap",tap,"focus",focus);
@@ -391,7 +414,12 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         }
         if (target.active() && (client.takeUnknownRelease() || unconfirmedEdit)) {
             unconfirmedEdit = false;
-            notice("上次操作结果未确认，请先核对，勿重复操作");
+            editorInterrupted = gestureInterrupted = false;
+            notice(UNCERTAIN);
+        } else if (target.active() && (editorInterrupted || gestureInterrupted)) {
+            if (!target.checking()) notice(editorInterrupted ? "控制已恢复，请重新点按 Mac 输入框"
+                    : "控制已恢复，请先抬起所有手指，再重新滑动");
+            editorInterrupted = gestureInterrupted = false;
         }
     }
 
@@ -399,6 +427,7 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         if (closed) return;
         connectionChanged();
         long time = now();
+        if (target.requested() && time-requestedAt >= 5000) verificationDeclined("暂时无法验证，请稍后重试");
         if (target.interrupted()) {
             if (time-stoppedAt >= 10_000) { host.endLive("网络中断已超过 10 秒，连接已结束。"); return; }
         } else if (waitSince > 0 && time-waitSince >= (target.count() > 0 ? 3000 : 10000)) {
@@ -417,11 +446,14 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         postDelayed(poll,100);
     }
 
-    boolean touchAllowed() {
-        return !closed && !manual && sheet == Sheet.NONE && host.liveReady() && link.live
+    private boolean controlAllowed() {
+        return !closed && !manual && host.liveReady() && link.live && !link.reconnecting()
                 && target.active() && video.valid(target.epoch()) && client.canControl(target.epoch())
                 && client.inputRevision() == inputRevision;
     }
+
+    boolean touchAllowed() { return sheet == Sheet.NONE && !target.requested() && controlAllowed(); }
+    boolean checkingSwipe() { return target.checking(); }
 
     private boolean overlaps(View element,MotionEvent event) {
         if (element == null || !element.isShown()) return false;
@@ -433,27 +465,36 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
 
     boolean remoteTouch(MotionEvent event) {
         int action = event.getActionMasked();
+        boolean down = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN;
         if (!touchAllowed() || overlaps(floating,event) || overlaps(handle,event)
-                || overlaps(banner,event) || overlaps(keyBar,event)) {
+                || (down && overlaps(banner,event)) || overlaps(keyBar,event)) {
             restorePan();
             return false;
         }
-        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+        if (down) {
+            if (target.awaitingResult()) return false;
             int i = event.getActionIndex();
             int edge = ui.dp(24);
             int x = (int)event.getX(i), y = (int)event.getY(i);
             if (x < edge || y < edge || x >= getWidth()-edge || y >= getHeight()-edge
                     || !video.bounds().contains(x,y+pan)) return false;
             if (action == MotionEvent.ACTION_DOWN) {
+                editorRevokedUntil = 0;
                 if (editor != null || target.tap() != 0) blur(true,true);
                 if (tools) { tools = false; paint(); }
                 fade();
             } else if (event.getPointerCount() == 3 && !target.swipe()) {
-                notice("请在 Mac 上验证此屏的三指切换");
+                notice(verificationHint());
                 return false;
             }
         }
-        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) restorePan();
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            if (target.checking() && link.motion.engine.active() && link.motion.engine.axis == GestureEngine.Axis.HORIZONTAL) {
+                target.trialReleased();
+                paint();
+            }
+            restorePan();
+        }
         return true;
     }
 
@@ -489,7 +530,13 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
     }
 
     private void edit(int epoch,int focus,String operation,String text) {
-        if (!touchAllowed() || editor == null || !target.matches(epoch,focus)) return;
+        if (editor == null || !target.matches(epoch,focus)) return;
+        if (!touchAllowed()) {
+            rejected++;
+            editorInterrupted = true;
+            connectionChanged();
+            return;
+        }
         int seq = target.allocateEdit(focus);
         if (seq == 0) {
             blur(true,false);
@@ -662,8 +709,13 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
             default: break;
         }
         if (target.inputPaused()) {
-            TextView label = ui.label("控制已暂停，恢复后请重新落指",15,INK,false);
+            TextView label = ui.label(editorInterrupted ? "控制已暂停，恢复后请重新点按输入框"
+                    : "控制已暂停，恢复后请重新落指",15,INK,false);
             ui.leading(label,R.drawable.ic_pause,21,AMBER);
+            banner().addView(label);
+        } else if (target.checking() || target.requested()) {
+            TextView label = ui.label(verificationHint(),15,INK,false);
+            ui.leading(label,R.drawable.ic_touch,21,ACCENT);
             banner().addView(label);
         } else if (!target.live()) {
             LinearLayout row = banner();
@@ -766,6 +818,8 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
 
     private void notice(String message) {
         if (closed) return;
+        if (UNCERTAIN.equals(message)) uncertainUntil = now()+2600;
+        else if (now() < uncertainUntil) message = UNCERTAIN+"\n"+message;
         LinearLayout row = banner();
         TextView label = ui.label(message,15,INK,false);
         ui.leading(label,R.drawable.ic_info,20,ACCENT);
@@ -774,7 +828,8 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
             if (row != banner || closed) return;
             chrome.removeView(row);
             banner = null;
-            if (manual || target.interrupted() || target.inputPaused() || !target.live()) paint();
+            if (manual || target.interrupted() || target.inputPaused() || target.checking()
+                    || target.requested() || !target.live()) paint();
         },2600);
     }
 
@@ -858,14 +913,66 @@ final class RemoteDesktop extends FrameLayout implements SessionStream.Listener,
         if (first) ui.add(chrome,ui.brand(),AUTO,48,Gravity.START|Gravity.TOP,30,20);
     }
 
+    private String verificationHint() {
+        if (target.requested()) return "正在等待 Mac 开始验证…";
+        if (target.checking()) return target.awaitingResult() ? "正在核验，请勿移动鼠标，等待 Mac 返回结果"
+                : "鼠标留在另一屏。15 秒内重新落指，三指横滑过半后松手一次";
+        if (target.canVerify()) return "请松手，点右侧把手 → 手势 → 开始验证";
+        return "请在 Mac 菜单栏打开「触界」，在窗口中点「验证此屏三指切换」";
+    }
+
+    private void verify(int id,int token,int epoch,long revision) {
+        if (sheet != Sheet.GESTURES || !controlAllowed() || revision != inputRevision
+                || !target.requestVerification(id,token,epoch)) {
+            if (!closed && sheet == Sheet.GESTURES) notice("暂时无法验证，请稍后重试");
+            return;
+        }
+        requestedAt = now();
+        if (!stream.send("verify","id",id,"token",token,"epoch",epoch)) return;
+        sheet = Sheet.NONE;
+        tools = false;
+        paint();
+    }
+
+    private void verificationDeclined(String text) {
+        if (target.requested()) {
+            target.verificationDeclined();
+            client.requireNewDown();
+            paint();
+        }
+        if (text.equals("请先把鼠标移到另一块屏幕")) text += "，再从「手势」重试";
+        else if (text.equals("请在 Mac 上验证此屏的三指切换"))
+            text = target.checking() ? verificationHint() : "请在 Mac「触界」窗口点「验证此屏三指切换」";
+        notice(text);
+    }
+
+    private void verificationResult() {
+        notice(target.swipe() ? "验证通过，已开启此屏三指切换" : "验证未通过。"+verificationHint());
+    }
+
     private void gestures() {
         LinearLayout box = modal(640,0xa6070b11);
         ui.header(box,"手势指南",this::back);
+        if (target.inputPaused()) {
+            ui.detail(box,R.drawable.ic_pause,"控制已暂停","恢复后可重新操作，请先抬起所有手指。");
+        } else if (target.checking() || target.requested()) {
+            ui.detail(box,R.drawable.ic_touch,"正在验证"+name(),verificationHint());
+        } else if (target.canVerify()) {
+            ui.detail(box,R.drawable.ic_screen,"验证"+name()+"的三指切换",
+                    "验证可能切换另一屏的桌面。请先把 Mac 鼠标移到另一屏并保持不动。开始后 15 秒内，在 Pad 上三指横滑，让桌面滑过一半后松手一次，等待结果。");
+            int id = target.request(), token = target.desired(), epoch = target.epoch();
+            long revision = inputRevision;
+            ui.place(box,ui.primary("开始验证",R.drawable.ic_touch,() -> verify(id,token,epoch,revision)),AUTO,54,14);
+        } else if (!target.swipe()) {
+            ui.detail(box,R.drawable.ic_screen,"在 Mac 上验证三指切换",
+                    "在 Mac 菜单栏点「触界」→「验证此屏三指切换…」，再点窗口中的同名按钮。若显示「三指切换需要独立空间…」，请在 Mac 检查「显示器具有单独的空间」。");
+        } else ui.detail(box,R.drawable.ic_screen,"三指横滑","在所选屏幕上左右切换桌面。");
+        ui.detail(box,R.drawable.ic_mac,"切换显示器",target.count()>1
+                ? "点右侧把手，再点工具条中的屏幕名称，选择另一块已共享的屏幕。"
+                : "当前仅共享一屏。可在 Mac「触界」的「管理屏幕」中选择更多屏幕。");
         ui.detail(box,R.drawable.ic_cursor,"单指轻点","点按目标。点中支持的普通输入框可调出键盘。");
         ui.detail(box,R.drawable.ic_touch,"长按拖动","按住后移动，抬起手指即可松开。");
         ui.detail(box,R.drawable.ic_touch,"双指滑动","上下滚动页面，双指捏合可缩放内容。");
-        ui.detail(box,R.drawable.ic_screen,"三指横滑",target.swipe()
-                ? "在所选屏幕上左右切换桌面。" : "请在 Mac 上验证此屏的三指切换。");
         ui.detail(box,R.drawable.ic_mac,"三指竖滑","仅 Mac 单屏时可用。上滑看所有桌面，下滑查看当前应用窗口。");
         ui.line(box);
         ui.place(box,ui.label("从画面中间起手，避免触发系统边缘手势。",14,MUTED,false),AUTO,AUTO,16);

@@ -483,7 +483,8 @@ def summarize(folder: Path) -> str:
             lines.append("Mac 权限检查未通过。")
     if "session-target" in phases:
         for phase, label in (("session-target", "目标画面"), ("session-rendered", "渲染回执"),
-                             ("session-ready", "操作状态确认"), ("session-swipe-ok", "三指验证通过"),
+                             ("session-ready", "操作状态确认"), ("session-swipe-started", "开始三指验证"),
+                             ("session-swipe-ok", "三指验证通过"),
                              ("session-swipe-disabled", "三指验证未通过")):
             lines.append(f"Mac 记录到{label} {phases[phase]} 次。")
         lines.append(f"Mac 记录到启动采集 {phases['capture-started']} 次，"

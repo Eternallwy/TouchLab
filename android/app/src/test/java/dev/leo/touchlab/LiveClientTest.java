@@ -755,6 +755,8 @@ public final class LiveClientTest {
             Frame tap = p.next(POINTER_END);
             check(tap.pointer.x==70000 && tap.pointer.epoch==5,"queued tap and old UP discarded");
             p.client.target(0,false);
+            check(p.client.takeUnknownRelease() && !p.client.takeUnknownRelease(),
+                    "host hold reports a sent unconfirmed tap exactly once");
             idle = p.next(IDLE);
             p.send(new Frame(ECHO,0,true,p.clientId,++p.sent,idle.seq,0,0));
             p.expect("Mac 实测");
@@ -763,6 +765,8 @@ public final class LiveClientTest {
             Thread.sleep(5);
             check(p.client.canControl(5) && p.client.acceptsDown(0) && !p.client.acceptsDown(100),
                     "held=false requires a new physical DOWN on the same epoch");
+            p.client.requireNewDown();
+            check(!p.client.acceptsDown(4),"pre-verification down cannot participate in a trial");
         }
     }
 

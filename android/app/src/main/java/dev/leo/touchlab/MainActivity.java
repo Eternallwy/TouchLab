@@ -362,7 +362,7 @@ public final class MainActivity extends Activity {
             logo.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));
             header.addView(logo,dp(36),dp(36));
             gap(header,10);
-            TextView title = label(wide ? "触界 · 手势实验室  v0.2.1" : "触界  v0.2.1",wide?18:16,INK,true);
+            TextView title = label(wide ? "触界 · 手势实验室  v0.2.2" : "触界  v0.2.2",wide?18:16,INK,true);
             place(header,title,0,AUTO,1,0);
             LinearLayout tabs = stack(true);
             String[] names = {"触点","输入法","解码器","实时手势"};
@@ -519,7 +519,7 @@ public final class MainActivity extends Activity {
                 + "\n系统构建 "+Build.DISPLAY+"    百度输入法小米版 "+version;
     }
     private void saveReport() {
-        StringBuilder data = new StringBuilder("触界 · 手势实验室  0.2.1\n").append(device());
+        StringBuilder data = new StringBuilder("触界 · 手势实验室  0.2.2\n").append(device());
         data.append("\n\n一、触点\n").append(gestures.report())
                 .append(audit.report())
                 .append(link.report())

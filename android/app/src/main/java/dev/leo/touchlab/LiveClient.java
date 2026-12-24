@@ -183,6 +183,7 @@ final class LiveClient {
     synchronized long clientId() { return videoPeer; }
     synchronized int lastTap() { return lastTap; }
     synchronized long inputRevision() { return inputRevision; }
+    synchronized void requireNewDown() { freshAfter = now(); }
     synchronized boolean takeUnknownRelease() {
         boolean unknown = unknownRelease;
         unknownRelease = false;
@@ -194,6 +195,8 @@ final class LiveClient {
     synchronized void target(int epoch, boolean swipe) {
         if (!product || epoch < 0) throw new IllegalStateException();
         if (epoch != inputEpoch || (allowSwipe && !swipe)) {
+            if (!refreshing && !strokes.isEmpty() && strokes.peekFirst().terminalWritten)
+                unknownRelease = true;
             clearStrokes(Drop.MODE);
             freshAfter = now();
             wake();

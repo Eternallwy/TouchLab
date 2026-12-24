@@ -208,6 +208,70 @@ public final class ProductTest {
         assert !state.interrupted() && !state.ready() && !state.target(next,2,8,true,true);
     }
 
+    private static void verification() {
+        ControlTarget state = new ControlTarget();
+        ControlTarget.Screen a = new ControlTarget.Screen(1,"内建屏",3024,1964,0,0);
+        ControlTarget.Screen b = new ControlTarget.Screen(2,"外接屏",2560,1440,-2560,0);
+        assert state.offer(new ControlTarget.Screen[]{a,b},1,true);
+        int id = state.select(2);
+        assert state.target(id,2,2,true,false);
+        assert !state.requestVerification(id,2,2);
+        state.rendered(2,7);
+        assert state.frameToConfirm() == 7 && state.confirm(id,2,true,false);
+        assert !state.canVerify() && !state.requestVerification(id,2,2); // Old host.
+        assert state.confirm(id,2,true,false,true,false);
+        assert state.canVerify() && !state.swipe() && !state.requested();
+        assert !state.requestVerification(id+1,2,2);
+        assert !state.requestVerification(id,1,2);
+        assert !state.requestVerification(id,2,1);
+        assert state.requestVerification(id,2,2) && !state.requestVerification(id,2,2);
+        assert state.requested() && !state.checking() && !state.swipe();
+        state.verificationDeclined();
+        assert !state.requested() && !state.checking() && !state.swipe();
+        state.pauseInput();
+        assert !state.canVerify() && !state.requestVerification(id,2,2);
+        assert state.resumeInput(2,true,true) && state.requestVerification(id,2,2);
+        assert !state.confirm(id,1,true,true,false,true) && !state.swipe();
+        assert state.confirm(id,2,true,true,false,true);
+        assert !state.requested() && state.checking() && state.swipe() && !state.awaitingResult();
+        assert !state.requestVerification(id,2,2);
+        assert state.hold(id,2,2,true,true,true,false,true);
+        assert state.hold(id,2,2,true,true,false,false,true);
+        assert state.resumeInput(2,true,true) && state.checking() && !state.awaitingResult();
+        state.trialReleased();
+        assert state.awaitingResult() && !state.requestVerification(id,2,2);
+        assert state.hold(id,2,2,true,false,true,false,true);
+        assert state.hold(id,2,2,true,false,false,false,true);
+        assert state.resumeInput(2,true,true) && state.checking() && state.awaitingResult();
+        assert state.confirm(id,2,true,false,true,false); // Failed trial.
+        assert !state.awaitingResult() && !state.checking() && !state.swipe() && state.canVerify();
+        assert state.confirm(id,2,true,true,false,true); // Mac started its own trial.
+        state.trialReleased();
+        assert state.confirm(id,2,true,true,false,false) && state.swipe() && !state.checking();
+        assert !state.requestVerification(id,2,2);
+        assert state.confirm(id,2,true,false,true,false) && state.requestVerification(id,2,2);
+        state.interrupt();
+        assert !state.requested() && !state.canVerify() && !state.requestVerification(id,2,2);
+        assert state.target(id,2,3,true,false) && state.finishInterruption();
+        state.rendered(3,1);
+        assert state.frameToConfirm() == 1 && state.confirm(id,3,true,false,true,false);
+        assert !state.requestVerification(id,2,2);
+        assert state.requestVerification(id,2,3) && state.surfaceReset();
+        assert !state.canVerify() && !state.requested() && !state.checking();
+        int next = state.select(1);
+        assert !state.requestVerification(id,2,3);
+        assert state.target(next,1,4,false,false);
+        state.rendered(4,2);
+        assert state.frameToConfirm() == 2 && state.confirm(next,4,false,false,true,false);
+        assert !state.canVerify() && !state.requestVerification(next,1,4);
+        assert state.offer(new ControlTarget.Screen[]{a},5,true);
+        next = state.select(1);
+        assert state.target(next,1,6,true,false);
+        state.rendered(6,1);
+        assert state.frameToConfirm() == 1 && state.confirm(next,6,true,false,true,false);
+        assert !state.canVerify() && !state.requestVerification(next,1,6);
+    }
+
     private static void editor() {
         StringBuilder seen = new StringBuilder();
         ImeCommit.Sink sink = new ImeCommit.Sink() {
@@ -343,9 +407,11 @@ public final class ProductTest {
         target();
         recovery();
         inputPause();
+        verification();
         editor();
         udp();
         helper();
         System.out.println("PASS   TLP1 选屏、渲染回执、会话加密、能力锁定、三指代次、组词、同屏停控、提前换代与未确认输入撤销");
+        System.out.println("PASS   TLP1 手动验证入口、拒绝与重试、单次横滑、停控前后核验状态与旧授权失效");
     }
 }

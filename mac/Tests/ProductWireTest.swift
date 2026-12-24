@@ -27,8 +27,32 @@ struct ProductWireTest {
         precondition(!gate.unlock(epoch:2,sent:false,recent:true))
         precondition(!gate.unlock(epoch:2,sent:true,recent:false))
         precondition(gate.unlock(epoch:2,sent:true,recent:true))
+        precondition(allowsPadVerification(connected:[8,9],approved:[9,8],separateSpaces:true))
+        for ids: [UInt32] in [[],[8],[8,8],[8,10],[8,9,10]] {
+            precondition(!allowsPadVerification(connected:[8,9],approved:ids,separateSpaces:true))
+        }
+        precondition(!allowsPadVerification(connected:[8,9],approved:[9,8],separateSpaces:false))
+        precondition(!allowsPadVerification(connected:[8],approved:[8],separateSpaces:true))
+        let request = pad.seal("verify",["id":1,"token":2,"epoch":2])!
+        let verification = mac.open(request)!
+        precondition(gate.matchesVerification(verification))
+        for fields in [["id":2,"token":2,"epoch":2],["id":1,"token":3,"epoch":2],
+                       ["id":1,"token":2,"epoch":1],["id":1,"epoch":2]] {
+            let stale = mac.open(pad.seal("verify",fields)!)!
+            precondition(!gate.matchesVerification(stale))
+        }
+        for (live,swipe,checking,held,allowed) in [(true,false,false,false,true),
+                (false,false,false,false,false),(true,true,false,false,false),
+                (true,false,true,false,false),(true,false,false,true,false)] {
+            let state = gate.state(live:live,swipe:swipe,checking:checking,held:held,verify:true)
+            let capability = pad.open(mac.seal("control",state)!)!
+            precondition((capability.verify == true) == allowed)
+        }
         precondition(!gate.select(1,token:3) && gate.token == 2)
         precondition(gate.select(2,token:3) && !gate.ready)
+        precondition(!gate.matchesVerification(verification))
+        precondition(gate.state(live:true,swipe:false,checking:false,verify:true)["verify"] == nil)
+        print("PASS   三指验证仅在全屏授权、独立空间与当前放行代次有效")
         gate.target(3)
         gate.render(1,epoch:3,frame:4)
         precondition(!gate.unlock(epoch:3,sent:true,recent:true))

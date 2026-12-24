@@ -9,7 +9,7 @@ struct ProductWire {
         let t: String
         let epoch, token, id, frame, tap, focus, seq: UInt32?
         let text, op: String?
-        let speed, held: Bool?
+        let speed, held, verify: Bool?
     }
     private let outgoing: SymmetricKey
     private let incoming: SymmetricKey
@@ -83,10 +83,15 @@ struct ProductGate {
         guard let id, let value, id > 0, value > 0 else { return false }
         return id == request && value == epoch
     }
-    func state(live: Bool, swipe: Bool, checking: Bool, held: Bool? = nil) -> [String:Any] {
+    func matchesVerification(_ m: ProductWire.Message) -> Bool {
+        ready && m.t == "verify" && m.id == request && m.token == token && m.epoch == epoch
+    }
+    func state(live: Bool, swipe: Bool, checking: Bool, held: Bool? = nil,
+               verify: Bool = false) -> [String:Any] {
         var fields: [String:Any] = ["id":request,"token":token,"epoch":epoch,
                                     "live":live,"swipe":swipe,"checking":checking]
         if let held { fields["held"] = held }
+        if verify && ready && live && !swipe && !checking && held != true { fields["verify"] = true }
         return fields
     }
     mutating func render(_ id: UInt32, epoch value: UInt32, frame number: UInt32) {
@@ -98,6 +103,13 @@ struct ProductGate {
         ready = true
         return true
     }
+}
+
+// A trial can affect a different display if Dock ignores the target point.
+// Only the Mac can start that trial when any display is outside the grant.
+func allowsPadVerification(connected: [UInt32], approved: [UInt32], separateSpaces: Bool) -> Bool {
+    separateSpaces && connected.count > 1 && connected.count == approved.count &&
+        Set(connected).count == connected.count && Set(connected) == Set(approved)
 }
 
 // A brief control outage does not retire a rendered target. Require an

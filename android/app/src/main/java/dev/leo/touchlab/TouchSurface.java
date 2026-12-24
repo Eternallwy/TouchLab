@@ -125,6 +125,9 @@ final class TouchSurface extends View {
 
     private void direct(MotionEvent e, GestureEngine.Action action) {
         if (panel==null || panel.video==null || panel.motion!=live) return;
+        // The first two contacts of a verification swipe must not move the
+        // Mac pointer off the other display before its third contact lands.
+        if (panel.desktop!=null && panel.desktop.checkingSwipe()) return;
         // pointer() cancels direct input on the third contact. Check ownership
         // first so a committed drag, scroll or pinch cannot turn into a swipe.
         if (action==GestureEngine.Action.ADD && e.getPointerCount()==GestureEngine.SWIPE_FINGERS
