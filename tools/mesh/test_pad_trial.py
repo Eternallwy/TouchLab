@@ -39,6 +39,7 @@ class TrialTest(unittest.TestCase):
                  "grant-confirm", "grant-scope-changed", "session-ready", "session-edited",
                  "session-control-held", "session-control-restored", "session-swipe-started",
                  "session-swipe-up", "session-swipe-down",
+                 "focus-missing", "focus-process", "focus-geometry",
                  "focus-no-window", "focus-no-match", "focus-unsupported", "focus-invalid", "focus-expired",
                  "session-keyboard-request", "session-keyboard-granted",
                  "mac-p2p 0 0 12 0 2 2",

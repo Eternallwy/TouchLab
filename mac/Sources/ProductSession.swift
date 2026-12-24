@@ -107,6 +107,9 @@ final class ProductSession: ObservableObject {
             guard let mesh = self?.mesh else { return }
             switch miss {
             case .window: mesh.phase(.focusWindow)
+            case .focus: mesh.phase(.focusMissing)
+            case .process: mesh.phase(.focusProcess)
+            case .geometry: mesh.phase(.focusGeometry)
             case .hit: mesh.phase(.focusHit)
             case .capability: mesh.phase(.focusCapability)
             case .validation: mesh.phase(.focusValidation)

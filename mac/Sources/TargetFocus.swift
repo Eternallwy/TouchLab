@@ -36,6 +36,23 @@ enum TargetEditorRules {
         return rangeWritable ? .select : .key
     }
 
+    // Position the IME without making a missing accessibility frame proof
+    // of focus. A missing rectangle needs independently verified ownership.
+    static func visible(frame: CGRect?, window: CGRect, bounds: CGRect, point: CGPoint?,
+                        ownedFocus: Bool, exactHit: Bool) -> CGRect? {
+        let box = window.intersection(bounds)
+        guard !box.isEmpty else { return nil }
+        if let point, !box.contains(point) { return nil }
+        if let frame {
+            let shown = frame.intersection(box)
+            guard !shown.isEmpty, point.map({ shown.contains($0) }) ?? true else { return nil }
+            return shown
+        }
+        guard ownedFocus, point == nil || exactHit else { return nil }
+        let anchor = point ?? CGPoint(x:box.midX,y:box.midY)
+        return CGRect(x:anchor.x-16,y:anchor.y-16,width:32,height:32).intersection(box)
+    }
+
     static func route(role: String, subrole: String?, enabled: Bool?, protected: Bool,
                       textWritable: Bool, rangeWritable: Bool,
                       focused: Bool = false, valueWritable: Bool = false,
@@ -64,7 +81,7 @@ enum TargetEditorRules {
 
 @MainActor
 final class TargetFocus {
-    enum Miss { case window, hit, capability, validation, elapsed }
+    enum Miss { case window, focus, process, geometry, hit, capability, validation, elapsed }
     enum Origin: Equatable {
         case tap(UInt32), keyboard(UInt32)
     }
@@ -348,6 +365,32 @@ enum AXTarget {
         attr(object,kAXRoleAttribute) as? String
     }
 
+    static func isEditor(_ object: AXUIElement) -> Bool {
+        guard let role = role(object) else { return false }
+        return role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole
+    }
+
+    // Some toolkits publish the active editor on the system or window
+    // before the app. Never override another field (including a password)
+    // with the hit-test result. The latter needs its own current focus bit.
+    static func focused(app: AXUIElement, window: AXUIElement, system: AXUIElement,
+                        hint: AXUIElement?) -> AXUIElement? {
+        for parent in [app,system,window] {
+            guard let current = node(parent,kAXFocusedUIElementAttribute) else { continue }
+            if isEditor(current) { return current }
+            guard let kind = role(current),
+                  [kAXGroupRole,kAXToolbarRole,kAXWindowRole,kAXApplicationRole].contains(kind) else { return current }
+        }
+        guard let hint, isEditor(hint), attr(hint,kAXFocusedAttribute) as? Bool == true,
+              let owner = node(hint,kAXWindowAttribute), CFEqual(owner,window) else { return nil }
+        return hint
+    }
+
+    static func ownsFocus(_ field: AXUIElement, in window: AXUIElement) -> Bool {
+        guard let owner = node(field,kAXWindowAttribute), CFEqual(owner,window) else { return false }
+        return attr(field,kAXFocusedAttribute) as? Bool == true
+    }
+
     static func editorRoute(_ object: AXUIElement) -> TargetEditorRules.Route? {
         guard let role = role(object),
               role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole else { return nil }
@@ -516,17 +559,24 @@ private final class AXTargetBackend: TargetBackend, @unchecked Sendable {
               let window = AXTarget.node(app,kAXFocusedWindowAttribute),
               let box = AXTarget.frame(window),
               AXTarget.active(app,window:window,in:bounds) else { return nil }
-        miss = .hit
-        guard let field = AXTarget.node(app,kAXFocusedUIElementAttribute),
-              AXTarget.pid(field) == pid, let frame = AXTarget.frame(field) else { return nil }
-        let visible = frame.intersection(box).intersection(bounds)
-        guard !visible.isEmpty else { return nil }
+        var hit: AXUIElement?
         if let point {
-            var hit: AXUIElement?
-            guard visible.contains(point),
+            miss = .hit
+            guard box.contains(point), bounds.contains(point),
                   AXUIElementCopyElementAtPosition(system,Float(point.x),Float(point.y),&hit) == .success,
-                  let hit, AXTarget.pid(hit) == pid, AXTarget.matches(hit,field) else { return nil }
+                  let hit, AXTarget.pid(hit) == pid else { return nil }
         }
+        miss = .focus
+        guard let field = AXTarget.focused(app:app,window:window,system:system,hint:hit) else { return nil }
+        miss = .process
+        guard AXTarget.pid(field) == pid else { return nil }
+        miss = .hit
+        if let hit, !AXTarget.matches(hit,field) { return nil }
+        miss = .geometry
+        let frame = AXTarget.frame(field)
+        guard let visible = TargetEditorRules.visible(frame:frame,window:box,bounds:bounds,point:point,
+                  ownedFocus:frame == nil && AXTarget.ownsFocus(field,in:window),
+                  exactHit:hit.map { CFEqual($0,field) } == true) else { return nil }
         miss = .capability
         guard let route = AXTarget.editorRoute(field) else { return nil }
         miss = .validation
@@ -547,7 +597,8 @@ private final class AXTargetBackend: TargetBackend, @unchecked Sendable {
             }
         }
         let editor = AXTargetEditor(app:app,window:window,field:field,bounds:bounds,rect:rect,
-                                    system:system,point:anchor,pid:pid,route:route)
+                                    system:system,point:anchor,pid:pid,route:route,
+                                    missingFrame:frame == nil)
         return editor.valid() ? editor : nil
     }
 }
@@ -584,6 +635,7 @@ private final class AXTargetEditor: TargetEditor, @unchecked Sendable {
     private let pid: pid_t
     private let route: TargetEditorRules.Route
     private let bounds: CGRect
+    private let missingFrame: Bool
     private let activity: [UInt32]
 
     // Only counters. A local click (including one in the same text field)
@@ -596,7 +648,7 @@ private final class AXTargetEditor: TargetEditor, @unchecked Sendable {
 
     init(app: AXUIElement, window: AXUIElement, field: AXUIElement, bounds: CGRect,
          rect: CGRect, system: AXUIElement, point: CGPoint, pid: pid_t,
-         route: TargetEditorRules.Route) {
+         route: TargetEditorRules.Route, missingFrame: Bool) {
         self.app = app
         self.window = window
         self.field = field
@@ -606,6 +658,7 @@ private final class AXTargetEditor: TargetEditor, @unchecked Sendable {
         self.point = point
         self.pid = pid
         self.route = route
+        self.missingFrame = missingFrame
         self.multiline = route == .multilineSelection
         activity = Self.localActivity
     }
@@ -614,10 +667,10 @@ private final class AXTargetEditor: TargetEditor, @unchecked Sendable {
         guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(), activity == Self.localActivity,
               AXTarget.active(app,window:window,in:bounds),
               AXTarget.belongs(field,to:window,system:system,point:point),
-              let current = AXTarget.node(app,kAXFocusedUIElementAttribute), CFEqual(current,field),
-              AXTarget.editorRoute(field) == route,
-              let visible = AXTarget.frame(field), visible.intersects(rect) else { return false }
-        return true
+              let current = AXTarget.focused(app:app,window:window,system:system,hint:field), CFEqual(current,field),
+              AXTarget.editorRoute(field) == route else { return false }
+        if let visible = AXTarget.frame(field) { return visible.intersects(rect) }
+        return missingFrame && AXTarget.ownsFocus(field,in:window)
     }
 
     private func postKey(_ op: TargetFocus.Edit, permit: () -> Bool) -> Bool {
@@ -625,7 +678,7 @@ private final class AXTargetEditor: TargetEditor, @unchecked Sendable {
               let (down,up) = TargetKey.events(op,source:source), CGPreflightPostEventAccess(),
               !IsSecureEventInputEnabled(), AXTarget.pid(field) == pid,
               AXTarget.active(app,window:window,in:bounds),
-              let current = AXTarget.node(app,kAXFocusedUIElementAttribute), CFEqual(current,field),
+              let current = AXTarget.focused(app:app,window:window,system:system,hint:field), CFEqual(current,field),
               CGEventSource.flagsState(.combinedSessionState)
                   .intersection([.maskCommand,.maskControl,.maskAlternate,.maskShift]).isEmpty,
               permit(), activity == Self.localActivity else { return false }

@@ -67,6 +67,21 @@ struct TargetFocusTest {
         precondition(Rules.backspace(cursor:2,previous:pairRange,rangeWritable:true) == .select)
         precondition(Rules.backspace(cursor:2,previous:pairRange,rangeWritable:false) == .key)
         precondition(Rules.backspace(cursor:3,previous:pairRange,rangeWritable:true) == .reject)
+        let screen = CGRect(x:-1200,y:0,width:1200,height:800)
+        let win = CGRect(x:-1100,y:10,width:950,height:700)
+        let click = CGPoint(x:-1030,y:40)
+        func visible(_ frame: CGRect?, _ point: CGPoint?, _ owned: Bool, _ exact: Bool) -> CGRect? {
+            Rules.visible(frame:frame,window:win,bounds:screen,point:point,ownedFocus:owned,exactHit:exact)
+        }
+        precondition(visible(nil,click,true,true)?.contains(click) == true)
+        precondition(visible(nil,click,true,false) == nil && visible(nil,click,false,true) == nil)
+        precondition(visible(nil,nil,true,false)?.midX == win.midX)
+        precondition(visible(nil,nil,false,false) == nil)
+        precondition(visible(nil,.zero,true,true) == nil)
+        let offscreen = CGRect(x:120,y:30,width:300,height:40)
+        precondition(visible(offscreen,nil,true,true) == nil)
+        precondition(visible(win,click,false,false) == win)
+        print("PASS   缺少控件位置时校验窗口归属与精确命中，拒绝屏外坐标")
         let pair = TargetKey.events(.insert("中文👩‍💻e\u{301}"),source:nil)!
         precondition(pair.0.type == .keyDown && pair.1.type == .keyUp && pair.0.flags.isEmpty)
         precondition(TargetKey.events(.backspace,source:nil)?.0.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Delete))

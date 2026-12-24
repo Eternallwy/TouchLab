@@ -47,6 +47,7 @@ _PHASES = set(MESSAGE) | {
     "session-control-held", "session-control-restored",
     "session-focus", "session-edited", "session-rejected", "session-swipe-started", "session-swipe-ok", "session-swipe-disabled",
     "session-swipe-up", "session-swipe-down",
+    "focus-missing", "focus-process", "focus-geometry",
     "focus-no-window", "focus-no-match", "focus-unsupported", "focus-invalid", "focus-expired",
     "session-keyboard-request", "session-keyboard-granted",
     "ready", "closed", "video-subscribed", "share-approved", "capture-started",
