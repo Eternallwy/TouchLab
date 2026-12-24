@@ -11,8 +11,8 @@ private final class LocalField: TargetBackend, TargetEditor, @unchecked Sendable
         rect = field.frame
     }
     func activate(_ bounds: CGRect, permit: () -> Bool) -> Bool { false }
-    func editor(at point: CGPoint, in bounds: CGRect) -> TargetEditor? {
-        valid() && rect.contains(point) ? self : nil
+    func editor(at point: CGPoint?, in bounds: CGRect) -> TargetEditor? {
+        valid() && (point.map { rect.contains($0) } ?? true) ? self : nil
     }
     @MainActor private var current: Bool {
         guard let editor = field.currentEditor() else { return false }

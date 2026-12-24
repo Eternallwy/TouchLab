@@ -260,6 +260,7 @@ final class LiveMesh {
         case noSTUN = "mac-discovery 0 0", noCandidate = "mac-discovery 1 0", hasCandidate = "mac-discovery 1 1"
         case hello = "session-hello", offered = "session-screens", target = "session-target"
         case rendered = "session-rendered", unlocked = "session-ready", focus = "session-focus"
+        case keyboardRequest = "session-keyboard-request", keyboardGranted = "session-keyboard-granted"
         case focusWindow = "focus-no-window", focusHit = "focus-no-match"
         case focusCapability = "focus-unsupported", focusValidation = "focus-invalid", focusElapsed = "focus-expired"
         case controlHeld = "session-control-held", controlRestored = "session-control-restored"

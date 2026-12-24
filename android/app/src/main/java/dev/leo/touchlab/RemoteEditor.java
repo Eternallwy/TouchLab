@@ -56,14 +56,14 @@ final class RemoteEditor extends EditText {
                 && isShown() && current.getAsBoolean();
     }
 
-    void show(boolean automatic,BooleanSupplier current) {
-        showRetry = new ImeCommit.ShowRetry(SystemClock.elapsedRealtime(),automatic);
+    void show(BooleanSupplier current) {
+        showRetry = new ImeCommit.ShowRetry(SystemClock.elapsedRealtime());
         requestFocus();
         post(() -> {
             if (canShow(current))
                 getContext().getSystemService(InputMethodManager.class).showSoftInput(this,0);
         });
-        if (automatic) postDelayed(() -> {
+        postDelayed(() -> {
             if (showRetry.take(SystemClock.elapsedRealtime(),canShow(current)))
                 getContext().getSystemService(InputMethodManager.class).showSoftInput(this,0);
         },ImeCommit.ShowRetry.DELAY_MS);

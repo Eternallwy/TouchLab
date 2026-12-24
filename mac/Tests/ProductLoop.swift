@@ -53,7 +53,7 @@ struct ProductLoop {
         var cipher = ProductWire(secret:secret,client:11)
         var udp: LiveSocket!
         var lan: ProductLAN!
-        var edited = false
+        var granted = false, edited = false, revoked = false
         var expectedSwipes: [UInt32:(axis:UInt8,position:Int32,epoch:UInt32)] = [
             8:(1,30_000,18), 9:(2,-70_000,19), 10:(2,70_000,19)
         ]
@@ -77,18 +77,18 @@ struct ProductLoop {
         lan = try ProductLAN(local:udp.local,peer:host,accept:{ data in
             guard let msg = cipher.open(data) else { return false }
             if msg.t == "hi" {
-                guard gate.select(1,token:1) else { return false }
+                guard gate.select(1,token:7) else { return false }
                 gate.target(18)
-                return lan.send(cipher.seal("target",["epoch":18,"id":1,"token":1])!)
+                return lan.send(cipher.seal("target",["epoch":18,"id":1,"token":gate.token])!)
             }
             if msg.t == "resume" {
-                guard edited, msg.id == 1, msg.epoch == 18 else { return false }
+                guard msg.id == 1, msg.epoch == 18 else { return false }
                 if gate.acceptsResume(id:msg.id,epoch:msg.epoch) {
-                    guard msg.n == 3 else { return false }
+                    guard msg.n == 2 else { return false }
                     gate.target(19)
-                    return lan.send(cipher.seal("target",["epoch":19,"id":1,"token":1])!)
+                    return lan.send(cipher.seal("target",["epoch":19,"id":1,"token":gate.token])!)
                 }
-                guard msg.n == 4, gate.epoch == 19 else { return false }
+                guard msg.n == 3, gate.epoch == 19 else { return false }
                 ignoredDuplicate = true
                 // Ping lets the probe see ordered progress without issuing another target.
                 return lan.send(cipher.seal("ping")!)
@@ -101,10 +101,28 @@ struct ProductLoop {
                 enabled = true
                 return lan.send(cipher.seal("control",offer)!)
             }
-            guard msg.t == "edit", msg.seq == 1, msg.epoch == 18,
+            guard gate.ready, let epoch = msg.epoch, epoch == gate.epoch else { return false }
+            if msg.t == "keyboard" {
+                guard let id = msg.id, let token = msg.token, let seq = msg.seq,
+                      gate.acceptKeyboard(id:id,token:token,epoch:epoch,seq:seq) else { return false }
+                if revoked && seq == 2 {
+                    return lan.send(cipher.seal("blur",["epoch":gate.epoch,"tap":0,"keyboard":seq,"focus":0])!)
+                }
+                guard !granted, seq == 1 else { return false }
+                granted = true
+                return lan.send(cipher.seal("focus",["epoch":gate.epoch,"tap":0,"keyboard":seq,"focus":23,
+                                                     "rect":[500,500,8000,1500],"multiline":false])!)
+            }
+            guard granted, !revoked, msg.focus == 23 else { return false }
+            if msg.t == "blur" {
+                guard edited, msg.tap == 0, msg.keyboard == .request(1) else { return false }
+                revoked = true
+                return lan.send(cipher.seal("blur",["epoch":gate.epoch,"tap":0,"keyboard":1,"focus":23])!)
+            }
+            guard msg.t == "edit", msg.seq == 1, msg.keyboard == nil,
                   msg.text == "北京🇨🇳", msg.op == "insert" else { return false }
             edited = true
-            return lan.send(cipher.seal("edited",["ok":true,"seq":1])!)
+            return lan.send(cipher.seal("edited",["epoch":gate.epoch,"focus":23,"ok":true,"seq":1])!)
         },ended:{})
         let pair = "TL1|127.0.0.1|\(udp.local.port)|\(key)\n"
         let java = Process()
@@ -121,12 +139,13 @@ struct ProductLoop {
             if !java.isRunning { break }
         }
         if java.isRunning { java.terminate(); throw LabFailure("TLP1 timeout") }
-        guard java.terminationStatus == 0, edited, expectedSwipes.isEmpty, ignoredDuplicate, enabled, gap.tapped else {
+        guard java.terminationStatus == 0, revoked, expectedSwipes.isEmpty, ignoredDuplicate, enabled, gap.tapped else {
             throw LabFailure("TLP1 mismatch")
         }
         lan.stop()
         udp.stop()
         print("TLP1 Swift ↔ Java · LAN 有序流、中文与 emoji、独立三指 UDP、忽略过期恢复请求通过")
+        print("TLP1 Swift ↔ Java · 手动键盘请求、授权、输入、主动撤销和再次请求拒绝通过")
         print("TLP1 Swift ↔ Java · 762 ms 控制丢包后同代恢复、首个新点按通过")
         print("TLP1 Swift ↔ Java · 首帧放行、横滑与上下滑的轴向、进度及屏幕代次通过")
     }

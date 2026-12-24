@@ -4,12 +4,28 @@ import CryptoKit
 // One cipher per approved pair. The helper, relay and LAN transport only see
 // sealed records. The two directions never share a key or sequence space.
 struct ProductWire {
+    // control advertises a capability. focus/blur identify a particular request.
+    enum Keyboard: Decodable, Equatable {
+        case capability(Bool), request(UInt32)
+
+        init(from decoder: Decoder) throws {
+            let field = try decoder.singleValueContainer()
+            if let flag = try? field.decode(Bool.self) { self = .capability(flag); return }
+            let id = try field.decode(UInt32.self)
+            guard id > 0, id <= UInt32(Int32.max) else {
+                throw DecodingError.dataCorruptedError(in:field,debugDescription:"Invalid keyboard request")
+            }
+            self = .request(id)
+        }
+    }
+
     struct Message: Decodable {
         let n: UInt64
         let t: String
         let epoch, token, id, frame, tap, focus, seq: UInt32?
         let text, op: String?
         let speed, held: Bool?
+        let keyboard: Keyboard?
     }
     private let outgoing: SymmetricKey
     private let incoming: SymmetricKey
@@ -59,6 +75,7 @@ struct ProductGate {
     private(set) var epoch: UInt32 = 0
     private(set) var frame: UInt32?
     private(set) var ready = false
+    private var lastKeyboard: UInt32 = 0
 
     mutating func invalidate() {
         epoch = 0
@@ -87,7 +104,15 @@ struct ProductGate {
         var fields: [String:Any] = ["id":request,"token":token,"epoch":epoch,
                                     "live":live,"swipe":swipe && live,"checking":false]
         if let held { fields["held"] = held }
+        if live && ready { fields["keyboard"] = true }
         return fields
+    }
+    // The request sequence belongs to the session and survives screen changes.
+    mutating func acceptKeyboard(id: UInt32, token: UInt32, epoch: UInt32, seq: UInt32) -> Bool {
+        guard ready, id == request, token == self.token, epoch == self.epoch,
+              seq > lastKeyboard, seq <= UInt32(Int32.max) else { return false }
+        lastKeyboard = seq
+        return true
     }
     mutating func render(_ id: UInt32, epoch value: UInt32, frame number: UInt32) {
         guard !ready, request != 0, id == request, value > 0, value == epoch, number > 0 else { return }

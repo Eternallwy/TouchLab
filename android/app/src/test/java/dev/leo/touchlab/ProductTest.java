@@ -261,18 +261,95 @@ public final class ProductTest {
         assert state.resumeInput(3,true,true) && state.active() && !state.swipe();
     }
 
+    private static void manualKeyboard() {
+        ControlTarget state = new ControlTarget();
+        ControlTarget.Screen a = new ControlTarget.Screen(1,"内建屏",3024,1964,0,0);
+        ControlTarget.Screen b = new ControlTarget.Screen(2,"外接屏",2560,1440,-2560,0);
+        assert state.offer(new ControlTarget.Screen[]{a,b},1,true);
+        int id = state.select(1);
+        assert state.target(id,1,2,true,true);
+        assert state.requestKeyboard() == 0;
+        state.rendered(2,1);
+        assert state.frameToConfirm() == 1 && state.confirm(id,2,true,true);
+        assert state.requestKeyboard() == 0; // Older host, automatic grants only.
+        assert !state.confirm(id,3,true,true,true) && state.requestKeyboard() == 0;
+        assert state.confirm(id,2,true,true,true);
+        int first = state.requestKeyboard();
+        assert first == 1 && state.tap() == 0 && state.currentSource(0);
+        assert state.requestKeyboard() == 0 && !state.grant(2,0,9);
+        assert !state.grant(2,first,first,9) && !state.grant(2,first,9);
+        assert !state.grant(3,0,first,9) && !state.grant(2,0,first+1,9);
+        assert !state.grant(2,0,first,0);
+        assert state.revoked(2,0,first,0) == ControlTarget.Revocation.DENIED;
+        assert !state.hasSource() && !state.grant(2,0,first,9);
+
+        int second = state.requestKeyboard();
+        assert second > first;
+        assert !state.focusExpired(1499) && state.focusExpired(1500);
+        state.blur(); // Timeout, lost window focus or local cancellation.
+        assert !state.focusExpired(1600) && !state.grant(2,0,second,10);
+        int third = state.requestKeyboard();
+        assert third > second && state.currentSource(57);
+        assert state.revoked(2,0,second,0) == ControlTarget.Revocation.STALE;
+        assert state.grant(2,0,third,11) && !state.grant(2,0,third,12);
+        assert !state.focusExpired(1800); // Confirmed focus outlasts the request.
+        assert state.revoked(2,0,third,0) == ControlTarget.Revocation.STALE;
+        assert state.requestKeyboard() == 0 && state.allocateEdit(11) == 1;
+        assert state.edited(2,11,1,true) && state.allocateEdit(11) == 2;
+        assert state.revoked(2,0,third,11) == ControlTarget.Revocation.UNCONFIRMED;
+        assert !state.edited(2,11,2,true);
+
+        int fourth = state.requestKeyboard();
+        state.tapped(fourth); // Identical numbers in independent namespaces.
+        assert !state.currentSource(fourth+1) && state.currentSource(fourth);
+        assert !state.grant(2,0,fourth,12);
+        assert state.revoked(2,0,fourth,0) == ControlTarget.Revocation.STALE;
+        assert state.grant(2,fourth,12);
+        state.tapped(42);
+        assert state.requestKeyboard() == 0 && state.tap() == 42;
+        assert state.revoked(2,42,0) == ControlTarget.Revocation.CLEARED;
+        int fifth = state.requestKeyboard();
+        assert fifth > fourth && !state.grant(2,42,13);
+        assert state.hold(id,1,2,true,true,true) && state.requestKeyboard() == 0;
+        assert state.hold(id,1,2,true,true,false) && state.resumeInput(2,true,true);
+        assert !state.grant(2,0,fifth,13) && state.swipe();
+        int sixth = state.requestKeyboard();
+        assert state.grant(2,0,sixth,14);
+        state.pauseInput();
+        assert !state.hasSource() && state.allocateEdit(14) == 0 && state.requestKeyboard() == 0;
+        assert state.resumeInput(2,true,true) && !state.grant(2,0,sixth,14);
+        int seventh = state.requestKeyboard();
+        int next = state.select(2);
+        assert !state.grant(2,0,seventh,15);
+        assert state.target(next,2,3,true,false);
+        state.rendered(3,1);
+        assert state.frameToConfirm() == 1 && state.confirm(next,3,true,false);
+        assert state.requestKeyboard() == 0; // Capability never leaks across displays.
+        assert state.confirm(next,3,true,false,true);
+        int eighth = state.requestKeyboard();
+        assert eighth > seventh && !state.grant(2,0,seventh,15) && !state.grant(3,0,seventh,15);
+        assert state.grant(3,0,eighth,16) && !state.swipe();
+        assert state.surfaceReset() && !state.hasSource() && !state.matches(3,16);
+        assert state.target(next,2,4,false,false);
+        state.rendered(4,1);
+        assert state.frameToConfirm() == 1 && state.confirm(next,4,false,false,true);
+        assert state.requestKeyboard() == 0; // Viewing does not imply typing.
+    }
+
     private static void keyboardRetry() {
         long now = 1000, due = now + ImeCommit.ShowRetry.DELAY_MS;
-        ImeCommit.ShowRetry unseen = new ImeCommit.ShowRetry(now,true);
+        ImeCommit.ShowRetry unseen = new ImeCommit.ShowRetry(now);
         assert unseen.take(due,true) && !unseen.take(due+1,true);
-        ImeCommit.ShowRetry dismissed = new ImeCommit.ShowRetry(now,true);
+        ImeCommit.ShowRetry dismissed = new ImeCommit.ShowRetry(now);
         dismissed.cancel();
         assert !dismissed.take(due,true);
-        ImeCommit.ShowRetry invalid = new ImeCommit.ShowRetry(now,true);
+        ImeCommit.ShowRetry invalid = new ImeCommit.ShowRetry(now);
         assert !invalid.take(due,false) && !invalid.take(due+1,true);
-        assert !new ImeCommit.ShowRetry(now,true).take(due-1,true);
-        assert !new ImeCommit.ShowRetry(now,true).take(now+800,true);
-        assert !new ImeCommit.ShowRetry(now,false).take(due,true);
+        assert !new ImeCommit.ShowRetry(now).take(due-1,true);
+        assert !new ImeCommit.ShowRetry(now).take(now+800,true);
+        ImeCommit.ShowRetry reopened = new ImeCommit.ShowRetry(due);
+        dismissed.cancel();
+        assert reopened.take(due+450,true) && !reopened.take(due+451,true);
     }
 
     private static void editor() {
@@ -412,11 +489,13 @@ public final class ProductTest {
         inputPause();
         pauseHints();
         automaticSwipe();
+        manualKeyboard();
         keyboardRetry();
         editor();
         udp();
         helper();
         System.out.println("PASS   TLP1 选屏、渲染回执、会话加密、能力锁定、三指代次、组词、同屏停控、提前换代与未确认输入撤销");
         System.out.println("PASS   TLP1 切屏后自动放行三指、撤销三指后仍可点按和编辑、停控保护");
+        System.out.println("PASS   TLP1 手动键盘能力协商、自动点按隔离、拒绝与迟到回执、换屏及停控撤销");
     }
 }

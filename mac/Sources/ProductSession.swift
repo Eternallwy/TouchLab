@@ -22,8 +22,6 @@ final class ProductSession: ObservableObject {
     private var lastPong: TimeInterval = 0
     private var controlLease = ProductControlLease()
     private var needsRecovery = false
-    private var activeTap: UInt32 = 0
-    private var activeFocus: UInt32 = 0
     private var requestUntil: TimeInterval = 0
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private var tokens = [UInt32:Screen]()
@@ -120,18 +118,18 @@ final class ProductSession: ObservableObject {
             return AXIsProcessTrusted()
         }
         focus.onGrant = { [weak self] grant in
-            guard let self, self.canInput(grant.epoch), self.activeTap == grant.tapID else { return }
-            self.activeFocus = grant.focusID
+            guard let self, self.canInput(grant.epoch) else { return }
             self.mesh?.phase(.focus)
+            if case .keyboard = grant.origin { self.mesh?.phase(.keyboardGranted) }
             let box = grant.rect
             let rect = [box.minX, box.minY, box.width, box.height].map { Int(($0*100_000).rounded()) }
-            self.send("focus",["epoch":grant.epoch,"tap":grant.tapID,"focus":grant.focusID,
-                               "rect":rect,"multiline":grant.multiline])
+            var fields = Self.focusFields(epoch:grant.epoch,origin:grant.origin,id:grant.focusID)
+            fields["rect"] = rect
+            fields["multiline"] = grant.multiline
+            self.send("focus",fields)
         }
-        focus.onRevoke = { [weak self] epoch,tap,key in
-            guard let self else { return }
-            if self.activeTap == tap { self.activeFocus = 0; self.activeTap = 0 }
-            self.send("blur",["epoch":epoch,"tap":tap,"focus":key])
+        focus.onRevoke = { [weak self] epoch,origin,key in
+            self?.send("blur",Self.focusFields(epoch:epoch,origin:origin,id:key))
         }
         focus.onActivation = { [weak self] epoch,success in
             guard let self, self.canInput(epoch), !success else { return }
@@ -139,15 +137,16 @@ final class ProductSession: ObservableObject {
         }
     }
 
+    private static func focusFields(epoch: UInt32, origin: TargetFocus.Origin, id: UInt32) -> [String:Any] {
+        switch origin {
+        case .tap(let tap): return ["epoch":epoch,"tap":tap,"focus":id]
+        case .keyboard(let seq): return ["epoch":epoch,"tap":0,"keyboard":seq,"focus":id]
+        }
+    }
+
     func tapped(epoch: UInt32, id: UInt32, point: CGPoint) {
         guard canInput(epoch) else { return }
-        activeTap = id
-        activeFocus = 0
-        if !AXIsProcessTrusted() {
-            notice("Mac 端需要辅助功能权限")
-            send("blur",["epoch":epoch,"tap":id,"focus":0])
-            return
-        }
+        if !AXIsProcessTrusted() { notice("Mac 端需要辅助功能权限") }
         focus.tap(epoch:epoch,tapID:id,point:point)
     }
 
@@ -219,9 +218,22 @@ final class ProductSession: ObservableObject {
                 video.preferSpeed = speed
                 if !paused && chosen != nil { reselect() }
             }
+        case "keyboard":
+            guard let id = m.id, let token = m.token, let epoch = m.epoch,
+                  let seq = m.seq, seq > 0 else { return false }
+            guard gate.acceptKeyboard(id:id,token:token,epoch:epoch,seq:seq) else { return true }
+            mesh?.phase(.keyboardRequest)
+            guard canInput(epoch) else {
+                send("blur",Self.focusFields(epoch:epoch,origin:.keyboard(seq),id:0))
+                return true
+            }
+            focus.keyboard(epoch:epoch,seq:seq)
         case "blur":
-            if m.epoch == video.epoch, m.tap == activeTap, m.focus == 0 || m.focus == activeFocus {
-                revokeEditor()
+            guard let epoch = m.epoch, epoch == video.epoch, let tap = m.tap, let id = m.focus else { return true }
+            if tap == 0, case .request(let seq) = m.keyboard {
+                focus.cancel(epoch:epoch,origin:.keyboard(seq),focusID:id)
+            } else if tap > 0, m.keyboard == nil {
+                focus.cancel(epoch:epoch,origin:.tap(tap),focusID:id)
             }
         case "edit": return edit(m)
         default: return false

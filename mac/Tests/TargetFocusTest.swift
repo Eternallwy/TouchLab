@@ -15,13 +15,13 @@ private final class StubEditor: TargetEditor, TargetBackend, @unchecked Sendable
     func disable() { lock.withLock { active = false } }
     func delayFocus() { lock.withLock { missing = 2 } }
     func activate(_ bounds: CGRect, permit: () -> Bool) -> Bool { permit() }
-    func editor(at point: CGPoint, in bounds: CGRect) -> TargetEditor? {
+    func editor(at point: CGPoint?, in bounds: CGRect) -> TargetEditor? {
         let early = lock.withLock {
             guard missing > 0 else { return false }
             missing -= 1
             return true
         }
-        return !early && rect.contains(point) && valid() ? self : nil
+        return !early && (point.map { rect.contains($0) } ?? true) && valid() ? self : nil
     }
     func valid() -> Bool { lock.withLock { active } }
     func apply(_ op: TargetFocus.Edit, permit: () -> Bool) -> Bool {
@@ -35,26 +35,38 @@ private final class StubEditor: TargetEditor, TargetBackend, @unchecked Sendable
 struct TargetFocusTest {
     private static func compatibility() {
         typealias Rules = TargetEditorRules
-        func route(_ app: Rules.App, _ role: String = kAXTextAreaRole, enabled: Bool? = true,
+        func route(_ role: String = kAXTextAreaRole, enabled: Bool? = true,
                    sub: String? = nil, protected: Bool = false, readOnly: Bool = false,
                    text: Bool = false, range: Bool = true, value: Bool = true,
                    selection: Bool = true, focused: Bool = true) -> Rules.Route? {
             Rules.route(role:role,subrole:sub,enabled:enabled,protected:protected,
-                        textWritable:text,rangeWritable:range,app:app,focused:focused,
+                        textWritable:text,rangeWritable:range,focused:focused,
                         valueWritable:value,selection:selection,readOnly:readOnly)
         }
-        precondition(route(.wechat) == .application && route(.iterm,enabled:nil) == .application)
-        precondition(route(.iterm,enabled:false) == nil && route(.standard) == nil)
-        precondition(route(.browser,kAXTextFieldRole,sub:kAXSearchFieldSubrole,text:true) == .selection)
-        precondition(route(.browser,kAXComboBoxRole) == .application)
-        precondition(route(.standard,text:true,range:false,selection:false) == .multilineSelection)
-        for app in [Rules.App.browser,.wechat,.iterm] {
-            precondition(route(app,kAXStaticTextRole) == nil && route(app,"AXWebArea") == nil)
-            precondition(route(app,kAXTextFieldRole,sub:kAXSecureTextFieldSubrole,text:true) == nil)
-            precondition(route(app,protected:true) == nil && route(app,readOnly:true,text:true) == nil)
-            precondition(route(app,range:false) == nil && route(app,value:false) == nil)
-            precondition(route(app,selection:false) == nil && route(app,focused:false) == nil)
+        precondition(route() == .application && route(enabled:nil) == .application)
+        precondition(route(enabled:false) == nil)
+        precondition(route(kAXTextFieldRole,sub:kAXSearchFieldSubrole,text:true) == .selection)
+        precondition(route(kAXTextFieldRole,range:false) == .application)
+        precondition(route(kAXTextFieldRole,selection:false) == .application)
+        precondition(route(kAXTextFieldRole,enabled:false) == nil)
+        precondition(route(kAXComboBoxRole,sub:kAXSearchFieldSubrole) == .application)
+        precondition(route(text:true,range:false,selection:false) == .multilineSelection)
+        precondition(route(kAXStaticTextRole) == nil && route("AXWebArea") == nil)
+        for role in [kAXTextFieldRole,kAXTextAreaRole,kAXComboBoxRole] {
+            precondition(route(role,sub:kAXSecureTextFieldSubrole,text:true) == nil)
+            precondition(route(role,protected:true) == nil && route(role,readOnly:true,text:true) == nil)
+            precondition(route(role,range:false,selection:false) == nil && route(role,value:false) == nil)
+            precondition(route(role,focused:false) == nil)
+            if role != kAXTextFieldRole {
+                precondition(route(role,range:false) == nil && route(role,selection:false) == nil)
+            }
         }
+        precondition(Rules.backspace(cursor:2,previous:nil,rangeWritable:true) == .key)
+        precondition(Rules.backspace(cursor:2,previous:CFRange(),rangeWritable:true) == .key)
+        let pairRange = CFRange(location:0,length:2)
+        precondition(Rules.backspace(cursor:2,previous:pairRange,rangeWritable:true) == .select)
+        precondition(Rules.backspace(cursor:2,previous:pairRange,rangeWritable:false) == .key)
+        precondition(Rules.backspace(cursor:3,previous:pairRange,rangeWritable:true) == .reject)
         let pair = TargetKey.events(.insert("中文👩‍💻e\u{301}"),source:nil)!
         precondition(pair.0.type == .keyDown && pair.1.type == .keyUp && pair.0.flags.isEmpty)
         precondition(TargetKey.events(.backspace,source:nil)?.0.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Delete))
@@ -98,7 +110,7 @@ struct TargetFocusTest {
         host.tap(epoch:1,tapID:4,point:click)
         await wait { grant != nil }
         let g = grant!
-        precondition(g.epoch == 1 && g.tapID == 4 && g.multiline && revokes == 2)
+        precondition(g.epoch == 1 && g.origin == .tap(4) && g.multiline && revokes == 2)
         precondition(g.rect == CGRect(x:0.275,y:0.09,width:0.2,height:0.04))
         precondition(TargetFocus.normalized(box.offsetBy(dx:1610,dy:0),in:box) == nil)
         precondition(TargetFocus.normalized(box.offsetBy(dx:-800,dy:-500),in:box)
@@ -169,6 +181,33 @@ struct TargetFocusTest {
         precondition(results == [false,false,true] && editor.saved == [.backspace])
         held.reset()
         print("PASS   同屏停控撤销在途编辑，恢复后仅新点按允许输入")
+
+        // No tap in this generation. A pending cancel or a late tap blur must
+        // never authorize or cancel the other request with the same number.
+        held.select(epoch:1,bounds:box,activate:false)
+        held.keyboard(epoch:1,seq:1)
+        held.cancel(epoch:1,origin:.keyboard(1),focusID:0)
+        held.keyboard(epoch:1,seq:2)
+        await wait { grant != nil }
+        let manual = grant!.focusID
+        precondition(grant?.origin == .keyboard(2))
+        held.cancel(epoch:1,origin:.tap(2),focusID:0)
+        held.cancel(epoch:2,origin:.keyboard(2),focusID:manual)
+        held.cancel(epoch:1,origin:.keyboard(2),focusID:oldFocus)
+        held.cancel(epoch:1,origin:.keyboard(1),focusID:0)
+        precondition(grant?.focusID == manual)
+        held.edit(epoch:1,focusID:manual,seq:1,op:value) { results.append($0) }
+        await wait { results.count == 4 }
+        precondition(results.last == true && editor.saved == [.backspace,value])
+        held.cancel(epoch:1,origin:.keyboard(2),focusID:manual)
+        precondition(grant == nil)
+        held.keyboard(epoch:1,seq:3)
+        held.tap(epoch:1,tapID:3,point:click)
+        held.cancel(epoch:1,origin:.keyboard(3),focusID:0)
+        await wait { grant != nil }
+        precondition(grant?.origin == .tap(3))
+        held.reset()
+        print("PASS   手动复核焦点、撤销、同号点按与迟到回执隔离")
 
         precondition(!TargetFocus.Edit.newline.valid(multiline:false))
         for item in ["", "\n", "\r", "\t", "\0", "\u{2028}", String(repeating:"a",count:4097)] {

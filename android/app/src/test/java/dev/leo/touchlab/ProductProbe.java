@@ -14,7 +14,7 @@ import java.util.function.BooleanSupplier;
 
 /** Only the Swift loopback executable supplies this ephemeral invitation. */
 public final class ProductProbe {
-    static void exchange(SessionCipher cipher, Socket socket, String request, String expected) throws Exception {
+    static void exchange(SessionCipher cipher, Socket socket, String request, String... expected) throws Exception {
         byte[] record = cipher.seal(request.getBytes(StandardCharsets.UTF_8));
         DataOutputStream out = new DataOutputStream(socket.getOutputStream());
         out.writeInt(record.length);
@@ -24,7 +24,9 @@ public final class ProductProbe {
         assert count >= SessionCipher.MIN && count <= SessionCipher.MAX;
         byte[] reply = new byte[count];
         input.readFully(reply);
-        assert new String(cipher.open(reply), StandardCharsets.UTF_8).contains(expected);
+        String response = new String(cipher.open(reply), StandardCharsets.UTF_8);
+        for (String field : expected)
+            assert response.contains(field + ",") || response.contains(field + "}") : field;
     }
 
     private static void await(BooleanSupplier ready) throws InterruptedException {
@@ -69,12 +71,21 @@ public final class ProductProbe {
             byte[] action = wire.seal(new LiveWire.Frame(
                     LiveWire.ACTIVE, LiveClient.HORIZONTAL, false, 11, 12, 10, 8, 30000, null, 18));
             udp.send(new DatagramPacket(action, action.length, invite.peer));
-            exchange(cipher, s, "{\"t\":\"edit\",\"seq\":1,\"op\":\"insert\",\"n\":2,\"epoch\":18,\"text\":\"北京🇨🇳\"}",
-                    "\"ok\":true");
             // Two ordered messages refer to the same interrupted picture.
-            exchange(cipher, s, "{\"t\":\"resume\",\"id\":1,\"epoch\":18,\"n\":3}", "\"epoch\":19");
-            exchange(cipher, s, "{\"t\":\"resume\",\"id\":1,\"epoch\":18,\"n\":4}", "\"t\":\"ping\"");
-            exchange(cipher, s, "{\"t\":\"frame\",\"id\":1,\"epoch\":19,\"frame\":3,\"n\":5}", "\"swipe\":true");
+            exchange(cipher, s, "{\"t\":\"resume\",\"id\":1,\"epoch\":18,\"n\":2}", "\"epoch\":19", "\"token\":7");
+            exchange(cipher, s, "{\"t\":\"resume\",\"id\":1,\"epoch\":18,\"n\":3}", "\"t\":\"ping\"");
+            exchange(cipher, s, "{\"t\":\"frame\",\"id\":1,\"epoch\":19,\"frame\":3,\"n\":4}",
+                    "\"t\":\"control\"", "\"swipe\":true", "\"keyboard\":true");
+            // A manual grant is independent of UDP taps. Edits still use only the granted focus.
+            exchange(cipher, s, "{\"t\":\"keyboard\",\"id\":1,\"token\":7,\"epoch\":19,\"seq\":1,\"n\":5}",
+                    "\"t\":\"focus\"", "\"epoch\":19", "\"tap\":0", "\"keyboard\":1", "\"focus\":23");
+            exchange(cipher, s, "{\"t\":\"edit\",\"seq\":1,\"op\":\"insert\",\"n\":6,\"epoch\":19,\"focus\":23,\"text\":\"北京🇨🇳\"}",
+                    "\"t\":\"edited\"", "\"epoch\":19", "\"focus\":23", "\"seq\":1", "\"ok\":true");
+            exchange(cipher, s, "{\"t\":\"blur\",\"epoch\":19,\"tap\":0,\"keyboard\":1,\"focus\":23,\"n\":7}",
+                    "\"t\":\"blur\"", "\"epoch\":19", "\"tap\":0", "\"keyboard\":1", "\"focus\":23");
+            // The next request gets its own refusal, never the previous focus.
+            exchange(cipher, s, "{\"t\":\"keyboard\",\"id\":1,\"token\":7,\"epoch\":19,\"seq\":2,\"n\":8}",
+                    "\"t\":\"blur\"", "\"epoch\":19", "\"tap\":0", "\"keyboard\":2", "\"focus\":0");
             // Android y decreases on an upward swipe. Both strokes use the new display epoch.
             int sequence = 13, stroke = 9;
             for (int position : new int[] {-70000, 70000}) {

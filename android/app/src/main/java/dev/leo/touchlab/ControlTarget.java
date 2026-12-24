@@ -20,6 +20,8 @@ final class ControlTarget {
 
     private Screen[] screens = new Screen[0];
     private int request, desired, epoch, visible, sent, tap, focus, nextEdit, lastEdit;
+    private int keyboard, nextKeyboard;
+    private boolean keyboardSupported;
     private int renderedEpoch, renderedFrame, interruptedRequest, interruptedEpoch;
     private boolean target, ready, live, swipe, needsResume, inputPaused, held;
 
@@ -41,6 +43,11 @@ final class ControlTarget {
     boolean held() { return held; }
     boolean active() { return ready && live && !inputPaused && !interrupted(); }
     int tap() { return tap; }
+    int keyboard() { return keyboard; }
+    boolean keyboardSupported() { return keyboardSupported; }
+    boolean hasSource() { return tap != 0 || keyboard != 0; }
+    boolean currentSource(int lastTap) { return keyboard != 0 || (tap > 0 && tap == lastTap); }
+    boolean focusExpired(long ageMillis) { return hasSource() && focus == 0 && ageMillis >= 1500; }
     int focus() { return focus; }
     int outstanding() { return nextEdit - lastEdit; }
 
@@ -58,7 +65,7 @@ final class ControlTarget {
     }
 
     void suspend() {
-        ready = target = swipe = needsResume = inputPaused = held = false;
+        ready = target = swipe = needsResume = inputPaused = held = keyboardSupported = false;
         sent = 0;
         blur();
     }
@@ -136,7 +143,7 @@ final class ControlTarget {
         if (sent != 0) needsResume = true;
         renderedEpoch = renderedFrame = 0;
         sent = 0;
-        ready = inputPaused = held = false;
+        ready = inputPaused = held = keyboardSupported = false;
         blur();
         return needsResume;
     }
@@ -148,10 +155,15 @@ final class ControlTarget {
     }
 
     boolean confirm(int id,int generation,boolean control,boolean gestures) {
+        return confirm(id,generation,control,gestures,false);
+    }
+
+    boolean confirm(int id,int generation,boolean control,boolean gestures,boolean keyboardCapability) {
         if (!target || interrupted() || id != request || generation != epoch || sent == 0 || renderedEpoch != epoch
                 || control != live) return false;
         ready = true;
         swipe = gestures;
+        keyboardSupported = control && keyboardCapability;
         visible = desired;
         return true;
     }
@@ -161,25 +173,50 @@ final class ControlTarget {
         if (active() && stroke > 0) tap = stroke;
     }
 
+    boolean canRequestKeyboard() {
+        return active() && keyboardSupported && focus == 0 && keyboard == 0 && nextKeyboard < Integer.MAX_VALUE;
+    }
+
+    // Manual requests share neither IDs nor timing with UDP taps. Never recycle
+    // a request number within this session, even across a pause or a new screen.
+    int requestKeyboard() {
+        // Do not let an ordered keyboard request overtake a UDP tap.
+        if (!canRequestKeyboard() || tap != 0) return 0;
+        return keyboard = ++nextKeyboard;
+    }
+
     boolean grant(int generation,int stroke,int id) {
-        if (!active() || generation != epoch || stroke <= 0 || stroke != tap || focus != 0 || id <= 0)
-            return false;
+        return grant(generation,stroke,0,id);
+    }
+
+    private boolean sourceMatches(int generation,int stroke,int sequence) {
+        return active() && generation == epoch && hasSource() && stroke == tap && sequence == keyboard;
+    }
+
+    boolean grant(int generation,int stroke,int sequence,int id) {
+        if (!sourceMatches(generation,stroke,sequence) || focus != 0 || id <= 0) return false;
         focus = id;
         return true;
     }
 
-    enum Revocation { STALE, CLEARED, UNCONFIRMED }
+    enum Revocation { STALE, CLEARED, DENIED, UNCONFIRMED }
 
     Revocation revoked(int generation,int stroke,int id) {
-        if (generation != epoch || stroke == 0 || stroke != tap || id != focus) return Revocation.STALE;
+        return revoked(generation,stroke,0,id);
+    }
+
+    Revocation revoked(int generation,int stroke,int sequence,int id) {
+        if (!sourceMatches(generation,stroke,sequence) || id != focus) return Revocation.STALE;
         // Host sends blur before its negative edit receipts. Retain the
         // uncertainty as an outcome, never the invalidated edit or focus.
         boolean pending = outstanding() > 0;
+        boolean denied = keyboard != 0 && focus == 0;
         blur();
+        if (denied) return Revocation.DENIED;
         return pending ? Revocation.UNCONFIRMED : Revocation.CLEARED;
     }
 
-    void blur() { tap = focus = nextEdit = lastEdit = 0; }
+    void blur() { tap = keyboard = focus = nextEdit = lastEdit = 0; }
 
     boolean matches(int generation,int id) {
         return active() && generation == epoch && focus > 0 && id == focus;

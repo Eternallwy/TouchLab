@@ -48,6 +48,7 @@ _PHASES = set(MESSAGE) | {
     "session-focus", "session-edited", "session-rejected", "session-swipe-started", "session-swipe-ok", "session-swipe-disabled",
     "session-swipe-up", "session-swipe-down",
     "focus-no-window", "focus-no-match", "focus-unsupported", "focus-invalid", "focus-expired",
+    "session-keyboard-request", "session-keyboard-granted",
     "ready", "closed", "video-subscribed", "share-approved", "capture-started",
     "share-unavailable", "share-permission", "capture-failed", "first-frame-sent",
     "video-paused", "video-resumed", "share-ended", "close-peer-bye",
